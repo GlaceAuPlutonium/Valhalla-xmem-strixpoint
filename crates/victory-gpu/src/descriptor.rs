@@ -143,7 +143,14 @@ static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLo
 fn mirror(handle: u64) {
     // Renderer port #2: its record is looked at again with the title's own.
     let marked = crate::port_descriptors::mark(handle);
-    if marked {
+    // Valhalla-xmem (flicker), `VICTORY_TELL_NOW`: a view the title makes is
+    // told to the records at once. Its words are in title memory now, and
+    // shaders on the card look its record up by them; left to the next
+    // round, the record's host slot is made only then, and a submission
+    // already on the card that reads the slot meanwhile (the title gives a
+    // streamed texture's slot its sharper view while frames run) finds
+    // nothing there: black for a frame.
+    if marked && !tell_now() {
         return;
     }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -160,8 +167,11 @@ fn mirror(handle: u64) {
         return;
     };
     if heap.desc.kind == VIEWS_KIND && !heap.canon {
-        if !crate::port_descriptors::adopted(heap.start) {
+        if !crate::port_descriptors::adopted(heap.start) || tell_now() {
             crate::records::told(heap, index, handle);
+            if marked {
+                TOLD_NOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         return;
     }
@@ -176,6 +186,16 @@ fn mirror(handle: u64) {
         }
     }
 }
+
+/// `VICTORY_TELL_NOW=1` ([`mirror`]; tried: every view the title makes
+/// got its host texture at once, the card ran out of memory, device lost).
+fn tell_now() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TELL_NOW").is_some_and(|v| v == "1"))
+}
+
+/// Since the start: views of an adopted heap told to the records at once.
+pub(crate) static TOLD_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How long that thread waits for a submission before it makes a round of its
 /// own. The title
@@ -1039,11 +1059,26 @@ fn wait_for(resource: usize, handle: u64) {
 #[cfg(windows)]
 pub(crate) fn make_waiting() {
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
-    for resource in made {
-        let handles = WAITING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&resource);
+    let made: Vec<(usize, Option<Vec<u64>>)> = made
+        .into_iter()
+        .map(|resource| {
+            let handles = WAITING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&resource);
+            (resource, handles)
+        })
+        .collect();
+    // Valhalla-xmem (flicker): the host heap is the one the card reads,
+    // also the submissions still on it. A slot made here views a host copy
+    // whose texels this submission's prelude uploads; a submission still on
+    // the card would read it empty in the meantime (black for a frame where
+    // the title streams new textures in). So the card runs what it has
+    // first (`VICTORY_WAITING_SETTLE=1`).
+    if made.iter().any(|(_, h)| h.as_ref().is_some_and(|h| !h.is_empty())) {
+        crate::host::card_ran_all();
+    }
+    for (resource, handles) in made {
         for handle in handles.into_iter().flatten() {
             // Only if the slot still holds a view of that texture: the
             // title may have written it since (and a view of another
@@ -1081,12 +1116,16 @@ fn record(handle: u64, view: View) {
     #[cfg(windows)]
     if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
         let [i, generation] = words_for(view.clone());
+        // What the slot held: read before the new words go there.
+        // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+        let old = unsafe { (handle as *const [u32; 4]).read_unaligned() };
         let words = [
             VIEW_TAG,
             i,
             generation,
             crate::records::describe(&view, i, generation),
         ];
+        crate::records::stand_in_early(&old, &words);
         put_record(handle, words);
         mirror(handle);
         return;

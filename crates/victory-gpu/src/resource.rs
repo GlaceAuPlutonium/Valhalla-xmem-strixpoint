@@ -2804,6 +2804,12 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
 
 #[cfg(windows)]
 impl HostTexture {
+    /// Whether its contents come from title memory and no upload into it
+    /// has been prepared yet (flicker diagnosis, Valhalla-xmem).
+    pub(crate) fn unfilled(&self) -> bool {
+        self.filled && self.holds.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    }
+
     pub(crate) fn flags(&self) -> u32 {
         self.flags
     }

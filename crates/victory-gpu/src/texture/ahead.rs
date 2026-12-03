@@ -83,6 +83,10 @@ pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
 }
 
 fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
+    // Flicker diagnosis (Valhalla-xmem), `VICTORY_COPY_SETTLE=13`: none.
+    if crate::host::copy_settle() == 13 {
+        return None;
+    }
     workers()?;
     let turned_down = || {
         STATS[4].fetch_add(1, Relaxed);
@@ -272,6 +276,15 @@ impl Worker {
 
     fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
         for job in jobs {
+            // Flicker diagnosis (Valhalla-xmem), `VICTORY_COPY_SETTLE=12`:
+            // the texture's memory may still be written by flights in the
+            // air (a title buffer copy on the card that brings its texels).
+            if crate::host::copy_settle() == 12 {
+                let (at, len) = job.staging.memory();
+                if crate::host::wait_flights_writing(at, len) {
+                    crate::host::COPY_AIR[5].fetch_add(1, Relaxed);
+                }
+            }
             job.staging.refresh();
         }
         // SAFETY: this worker's allocator and list, whose last submission has

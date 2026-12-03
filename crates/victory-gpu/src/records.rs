@@ -75,6 +75,13 @@ pub(crate) const APART: usize = 20;
 const UNMADE: usize = 21;
 const UNPLACED: usize = 22;
 
+/// For `crate::popwatch` (flicker screening), since the start: records made,
+/// freed, moved, stale, stood in, unmade, unplaced, left.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn pop_counts() -> [u64; 8] {
+    [MADE, FREED, MOVED, STALE, STOOD, UNMADE, UNPLACED, LEFT].map(|i| STATS[i].load(Relaxed))
+}
+
 pub(crate) fn count(what: usize, n: u64) {
     STATS[what].fetch_add(n, Relaxed);
 }
@@ -239,6 +246,30 @@ struct Places {
     moving: Mutex<()>,
 }
 
+/// `VICTORY_PLACES_FREE_FIRST` ([`Places::insert`]): on unless `0`.
+fn places_free_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACES_FREE_FIRST").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_PLACES_SETTLE=1` ([`Canon::slot`]).
+fn places_settle() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACES_SETTLE").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_PLACES_FENCE=1` ([`Places::put`]).
+fn places_fence() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACES_FENCE").is_some_and(|v| v == "1"))
+}
+
+/// Since the start: insertions into the table of places that moved
+/// records already there to their other place, and the records moved
+/// (flicker diagnosis, Valhalla-xmem: the card may read the table meanwhile);
+/// and the waits for the card before such an insertion ([`places_settle`]).
+pub(crate) static PLACES_MOVED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 fn places() -> Option<&'static Places> {
     static PLACES_TABLE: OnceLock<Option<Places>> = OnceLock::new();
     PLACES_TABLE
@@ -264,13 +295,31 @@ fn places_of(key: u64) -> [usize; 2] {
 impl Places {
     fn put(&self, at: usize, key: u64, slot: u32) {
         let to = (self.card.data + at * PLACE) as *mut u32;
+        // Flicker diagnosis (Valhalla-xmem), `VICTORY_PLACES_FENCE=1`: the
+        // table lies in the card's memory, written through the bar with
+        // write-combining, which may reach the card out of order; the card
+        // may read it meanwhile. A full fence after each step keeps the order.
+        let fenced = places_fence();
+        let step = || {
+            if fenced {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            }
+        };
         unsafe {
             to.add(2).write_volatile(0);
+            step();
             to.write_volatile(key as u32);
             to.add(1).write_volatile((key >> 32) as u32);
+            step();
             to.add(2).write_volatile(slot);
+            step();
         }
         self.held[at].store(slot, Release);
+    }
+
+    /// Whether both places of `key` hold a record now.
+    fn crowded(&self, key: u64) -> bool {
+        places_of(key).iter().all(|&at| self.held[at].load(Acquire) != 0)
     }
 
     fn find(&self, keys: &[AtomicU64], key: u64) -> u32 {
@@ -310,9 +359,26 @@ impl Places {
     fn insert(&self, keys: &[AtomicU64], key: u64, slot: u32) -> bool {
         let _moving = self.moving.lock().unwrap_or_else(|e| e.into_inner());
         let [a, b] = places_of(key);
+        // Valhalla-xmem (flicker): a free place of the two is taken as it is.
+        // Moving records already there (to make the first place free) changes
+        // places the card may be reading this moment, and with the table in
+        // the card's memory it can see the record in neither place: a view
+        // that reads nothing for a frame. Shaders look at both places.
+        if places_free_first() {
+            for at in [a, b] {
+                if self.held[at].load(Acquire) == 0 {
+                    self.put(at, key, slot);
+                    return true;
+                }
+            }
+        }
         let Some(way) = self.way(keys, a).or_else(|| self.way(keys, b)) else {
             return false;
         };
+        if way.len() > 1 {
+            PLACES_MOVED[0].fetch_add(1, Relaxed);
+            PLACES_MOVED[1].fetch_add(way.len() as u64 - 1, Relaxed);
+        }
         for pair in way.windows(2).rev() {
             let moved = self.held[pair[0]].load(Acquire);
             let Some(moved_key) = keys.get(moved as usize).map(|k| k.load(Acquire)) else {
@@ -508,6 +574,20 @@ impl Canon {
     pub(crate) fn slot(&self, key: u64, view: &View, now: bool) -> u32 {
         let frame = step();
         let shard = &self.shards[shard_of(key)];
+        // Flicker diagnosis (Valhalla-xmem), `VICTORY_PLACES_SETTLE=1`: a
+        // new record whose places are both taken moves others in the table
+        // the card reads; that waits until no submission is on the card.
+        // (Before the shard's lock: landing lets objects go.)
+        if places_settle()
+            && places().is_some_and(|p| p.crowded(key))
+            && !shard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&key)
+            && crate::host::wait_landed()
+        {
+            PLACES_MOVED[2].fetch_add(1, Relaxed);
+        }
         let slot = {
             let mut map = shard.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(&slot) = map.get(&key) {
@@ -811,6 +891,39 @@ fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) {
         STATS[STOOD].fetch_add(1, Relaxed);
     }
 }
+
+/// Valhalla-xmem (flicker), `VICTORY_STAND_EARLY` (on unless `0`): the title
+/// writes a slot's new view (`old` → `new` words) where shaders on the card
+/// may read it now: they look its record up by the new words, whose host
+/// slot is made only at the next round. Until then that record slot shows
+/// what the slot showed before ([`HostHeap::stand_in`]), not nothing. (A
+/// streamed texture's slot gets its sharper view while frames run; black
+/// for a frame where they read it meanwhile.)
+pub(crate) fn stand_in_early(old: &[u32; 4], new: &[u32; 4]) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_STAND_EARLY").is_none_or(|v| v != "0")) {
+        return;
+    }
+    if !viewed(old) || !viewed(new) || new[3] & BUFFER != 0 || old[3] & BUFFER != 0 {
+        return;
+    }
+    let (old_key, new_key) = (key_of(old[1], old[2]), key_of(new[1], new[2]));
+    if old_key == new_key {
+        return;
+    }
+    let c = canon();
+    let to = new[3] & SLOT;
+    let from = places().map_or(0, |p| p.find(&c.keys, old_key));
+    if to == 0 || from == 0 || to == from {
+        return;
+    }
+    if c.host.stand_in(to, from) {
+        EARLY_STOOD.fetch_add(1, Relaxed);
+    }
+}
+
+/// Since the start: record slots that stood in at once ([`stand_in_early`]).
+pub(crate) static EARLY_STOOD: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn forgotten(i: u32, generation: u32) {
     let c = canon();

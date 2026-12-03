@@ -319,6 +319,10 @@ struct Flip {
 static NEW_PENDING: std::sync::LazyLock<Mutex<std::collections::HashSet<(usize, u32, u64)>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Since the start: texture views shown at once by [`HostHeap::mirror`] whose
+/// host copy had no upload prepared yet.
+pub(crate) static EMPTY_SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Slots held back so since the start.
 pub(crate) static NEW_LATER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -2523,7 +2527,7 @@ impl HostHeap {
             let old = view_at(shown as u32, (shown >> 32) as u32);
             let kept = old.is_some_and(|old| match kin(&old, &view) {
                 Kin::Same => true,
-                kin => crate::resource::room_lately() && kin.kept(KEEP_SHOWN),
+                kin => crate::resource::room_lately() && kin.kept(keep_shown()),
             });
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
@@ -3133,24 +3137,40 @@ impl HostHeap {
     }
 
     pub(crate) fn stand_in(&self, to: u32, from: u32) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
         if to >= self.count || from >= self.count || self.sampler {
             return false;
         }
+        if self.made.get(to).unwrap_or(0) != 0 {
+            return false;
+        }
+        // From here the new slot shows nothing until it is made: counted by
+        // why (Valhalla-xmem, flicker screening, `STAND_REFUSED`).
         let shown = self.made.get(from).unwrap_or(0);
-        if shown == 0 || self.made.get(to).unwrap_or(0) != 0 {
+        if shown == 0 {
+            STAND_REFUSED[0].fetch_add(1, Relaxed);
             return false;
         }
         let Some(key) = self.cell_key(to) else {
+            STAND_REFUSED[1].fetch_add(1, Relaxed);
             return false;
         };
         let view = |key: u64| view_at(key as u32, (key >> 32) as u32);
         let (Some(old), Some(new)) = (view(shown), view(key)) else {
+            STAND_REFUSED[1].fetch_add(1, Relaxed);
             return false;
         };
         let kin = kin(&old, &new);
-        if !is_texture_view(&old)
-            || !(kin == Kin::Same || crate::resource::room_lately() && kin.kept(KEEP_SHOWN))
-        {
+        if !is_texture_view(&old) {
+            STAND_REFUSED[1].fetch_add(1, Relaxed);
+            return false;
+        }
+        if kin != Kin::Same && !kin.kept(keep_shown()) {
+            STAND_REFUSED[2].fetch_add(1, Relaxed);
+            return false;
+        }
+        if kin != Kin::Same && !crate::resource::room_lately() {
+            STAND_REFUSED[3].fetch_add(1, Relaxed);
             return false;
         }
         let _made = self.made.lock(to);
@@ -3468,7 +3488,7 @@ impl HostHeap {
                 // And of another texture that can stand for it: black, then
                 // grey for a frame or two is what popped.
                 if is_texture_view(&old) {
-                    let kept = crate::resource::room_lately() && kin.kept(KEEP_SHOWN);
+                    let kept = crate::resource::room_lately() && kin.kept(keep_shown());
                     rewritten(kin, kept);
                     if kept {
                         drop(held);
@@ -3501,7 +3521,7 @@ impl HostHeap {
                 let old = view_at(shown as u32, (shown >> 32) as u32);
                 let kept = old.is_some_and(|old| match kin(&old, &view) {
                     Kin::Same => true,
-                    kin => crate::resource::room_lately() && kin.kept(KEEP_SHOWN),
+                    kin => crate::resource::room_lately() && kin.kept(keep_shown()),
                 });
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
@@ -3532,6 +3552,17 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             if !self.sampler && is_texture_view(&view) {
                 note_before(index, shown, if later { "null, waits" } else { "at once" });
+            }
+            // Flicker diagnosis (Valhalla-xmem): a texture shown at once whose
+            // host copy has had no upload prepared yet reads empty until one
+            // runs.
+            if !later
+                && !self.sampler
+                && let View::Shader(resource, _) = placed_texture(&view).as_deref().unwrap_or(&view)
+                && crate::resource::host_copy(*resource as crate::object::This)
+                    .is_some_and(|c| c.unfilled())
+            {
+                EMPTY_SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
@@ -5104,7 +5135,17 @@ fn kin(old: &View, new: &View) -> Kin {
 /// showing until the new one is made and its upload has run: 1: one of the
 /// same kind in another place or size (2 would be any of the same dimension;
 /// with 0 it reads as zeros, then as the neutral texture).
-const KEEP_SHOWN: u8 = 1;
+/// `VICTORY_KEEP_SHOWN=<0|1|2>` sets it (from the Valhalla fork; 1 without it).
+fn keep_shown() -> u8 {
+    static KEEP: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| {
+        std::env::var("VICTORY_KEEP_SHOWN")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|k| *k <= 2)
+            .unwrap_or(1)
+    })
+}
 
 /// Slots that showed a texture and were written with a view of another,
 /// since the start, by [`Kin`] (moved, sized, other, none), and those of
@@ -5178,6 +5219,30 @@ fn same_bytes(old: u64, new: u64) {
             seen[5]
         );
     }
+}
+
+/// Stand-ins refused ([`HostHeap::stand_in`]), since the start: the old slot
+/// showed nothing, no view known, another kind of texture, no room lately.
+pub(crate) static STAND_REFUSED: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// [`pop_causes`], more (Valhalla-xmem, flicker screening): ranges noted as
+/// remapped, ranges dropped, slots made due by them, made slots found
+/// unmapped (made null), slots shown late.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn pop_more() -> [u64; 9] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [
+        STAND_REFUSED[0].load(Relaxed),
+        STAND_REFUSED[1].load(Relaxed),
+        STAND_REFUSED[2].load(Relaxed),
+        STAND_REFUSED[3].load(Relaxed),
+        STALE[1].load(Relaxed),
+        STALE[2].load(Relaxed),
+        STALE[3].load(Relaxed),
+        STALE[4].load(Relaxed),
+        LATE[0].load(Relaxed),
+    ]
 }
 
 /// For `crate::popwatch`, since the start: slots made null as they were

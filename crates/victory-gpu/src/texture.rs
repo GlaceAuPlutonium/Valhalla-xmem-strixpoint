@@ -78,6 +78,10 @@ pub(crate) struct Staging {
     dirty: std::sync::atomic::AtomicBool,
     dirty_levels: std::sync::atomic::AtomicU32,
     uploaded: std::sync::atomic::AtomicBool,
+    /// The host fence value of the submission whose prelude uploads it last
+    /// (`crate::host::preparing_fence`; 0: none): it is not detiled into
+    /// again before the card has run that (flicker, Valhalla-xmem).
+    sent: std::sync::atomic::AtomicU64,
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
     /// How many bytes of the texture's memory were mapped when a list last
@@ -1266,7 +1270,8 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     });
 }
 
-/// `VICTORY_KEEP_GPU_WRITTEN=1`: an upload from title
+/// `VICTORY_KEEP_GPU_WRITTEN` (Valhalla-xmem: on unless `0`; upstream
+/// follows `VICTORY_PLACED_COPIED` and is off by default): an upload from title
 /// memory leaves out the levels the host GPU copied into, also when the
 /// copy was recorded after the upload was asked for and submitted before it
 /// ([`GpuWritten`]). Off, a texture the host copied into is not uploaded
@@ -1274,8 +1279,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
 pub(crate) fn keep_gpu_written() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_KEEP_GPU_WRITTEN")
-            .map_or_else(|_| crate::resource::placed_copied(), |v| v.trim() == "1");
+        // (Valhalla-xmem: on by default, measured: it keeps
+        // a baked texture in every run.)
+        let on = std::env::var("VICTORY_KEEP_GPU_WRITTEN").map_or(true, |v| v.trim() != "0");
         tracing::info!(
             on,
             "uploads over textures the host GPU wrote since they were asked for are left out (VICTORY_KEEP_GPU_WRITTEN)"
@@ -1529,6 +1535,10 @@ impl PreludeUpload {
             crate::descriptor::host::levels_changed_after(self.staging.memory as u64);
         }
         self.staging.note_held();
+        self.staging.sent.store(
+            crate::host::preparing_fence(),
+            std::sync::atomic::Ordering::Release,
+        );
         let levels = self
             .staging
             .dirty_levels
@@ -2010,6 +2020,11 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        // The staging buffer is one: a submission still on the card may be
+        // uploading it into the host copy right now (its prelude). Writing
+        // the next contents under that copy tears the texture for a frame
+        // (`VICTORY_STAGING_WAIT=1`).
+        crate::host::card_ran(self.sent.load(std::sync::atomic::Ordering::Acquire));
         self.dirty_levels
             .store(u32::MAX, std::sync::atomic::Ordering::Release);
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
@@ -2551,6 +2566,7 @@ fn staging(
         dirty: std::sync::atomic::AtomicBool::new(true),
         dirty_levels: std::sync::atomic::AtomicU32::new(u32::MAX),
         uploaded: std::sync::atomic::AtomicBool::new(false),
+        sent: std::sync::atomic::AtomicU64::new(0),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
     });

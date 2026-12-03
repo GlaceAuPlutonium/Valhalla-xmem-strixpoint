@@ -2410,6 +2410,12 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     }
     #[cfg(windows)]
     if let Some(list) = host_list(this) {
+        // A value goes to the card at its place in the list where it can
+        // (`HostList::card_value`); the line still knows it was written.
+        let what = match what {
+            Written::Value(v) if list.card_value(address as usize, v, bytes) => Written::Card(v),
+            other => other,
+        };
         list.defer_write(address as *mut u8, what, bytes);
         return;
     }
