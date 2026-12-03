@@ -501,8 +501,9 @@ pub(crate) fn bound(this: This) {
 
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
-/// use starts that, see [`make`]).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// use starts that, see [`make`]). Not only in diagnostics builds:
+/// `VICTORY_UI_SCALE` asks it in every build (`draw::ui_viewport`).
+#[cfg(windows)]
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
