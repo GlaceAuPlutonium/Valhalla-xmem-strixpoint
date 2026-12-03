@@ -146,6 +146,13 @@ static SEEN: [AtomicU64; 1 << 13] = [const { AtomicU64::new(0) }; 1 << 13];
 static ROUND: AtomicU64 = AtomicU64::new(0);
 static BUSY_TICKS: AtomicU64 = AtomicU64::new(0);
 
+/// For the pop watch (flicker screening, Valhalla-xmem), since the start:
+/// pages moved up, down cold, down for room, down when touched, up as seen
+/// by the card.
+pub(crate) fn pop_counts() -> [u64; 5] {
+    [UP, DOWN_COLD, DOWN_ROOM, DOWN_TOUCHED, UP_SEEN].map(|i| COUNTS[i].load(Ordering::Relaxed))
+}
+
 fn count(what: usize, n: u64) {
     COUNTS[what].fetch_add(n, Ordering::Relaxed);
 }
@@ -832,13 +839,27 @@ fn seen_untouched(paged: &Paged, index: usize) -> bool {
     any_seen
 }
 
+/// Whether our own reads of title memory on the card through the processor
+/// (`crate::host::read`, the ones the card's copies do not take) take the
+/// pages read down ([`read_through`]): `VICTORY_READ_DOWN=1`. Off by default
+/// here, as before f68c5c9: with [`seen_moves`] the card's pages that go down
+/// so come up again; on an RX 9070 XT (16 GB) it moved 10,000 pages
+/// down where 3,700 went before, and the frames' p95 rose.
+pub(crate) fn read_down() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_READ_DOWN").is_some_and(|v| v == "1"))
+}
+
 fn moves() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES").is_none_or(|v| v != "0"))
 }
 
 /// Whether pages the card was shown and the title never touched go up as
-/// well, after the warm ones (`VICTORY_PAGES_SEEN=1`). Off unless asked:
+/// well, after the warm ones (`VICTORY_PAGES_SEEN=0` turns it off). On by
+/// default here: on an RX 9070 XT (16 GB) without it 800 MB fewer of the
+/// title's pages stayed on the card and the card took 2 ms longer a frame
+/// (measured). Upstream keeps it off:
 /// "shown" takes in whole stretches from what the card reads by address to
 /// the end of its span (`lazy::want_onward`, up to 1 GiB), far more than the
 /// card reads. Run play-1201 (RX 7900 XTX) took 46,000 of them up, 2.9 GB at
@@ -848,7 +869,7 @@ fn moves() -> bool {
 /// where measured: 41.1 to 41.4 fps (RX 9070).
 fn seen_moves() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES_SEEN").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES_SEEN").is_none_or(|v| v != "0"))
 }
 
 pub(super) fn line() -> Option<String> {

@@ -50,6 +50,12 @@ const SITES: usize = 64;
 static SITE: [AtomicUsize; SITES] = [const { AtomicUsize::new(0) }; SITES];
 static SITE_HITS: [AtomicU64; SITES] = [const { AtomicU64::new(0) }; SITES];
 
+/// For the pop watch (flicker screening), since the start: bindings,
+/// unbindings, pages shown to the card when first read, not shown at once.
+pub(crate) fn pop_counts() -> [u64; 4] {
+    [BINDS, UNBINDS, SEEN_LATER, NOT_SEEN].map(|i| COUNTS[i].load(Ordering::Relaxed))
+}
+
 fn count(what: usize, n: u64) {
     COUNTS[what].fetch_add(n, Ordering::Relaxed);
 }
@@ -138,6 +144,21 @@ pub(super) fn probe_card(um: &Um) -> bool {
         tracing::warn!("lazy pages: the driver shows the card every mapping at once; as before");
     }
     kept
+}
+
+/// Whether a mapping the card is not known to read yet is kept from it until
+/// it does. `VICTORY_LAZY_REVEAL=0` (Valhalla-xmem): every mapping is shown at
+/// once (a test against one-frame flicker: memory the card reads before it
+/// is shown reads nothing).
+fn hides() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_LAZY_REVEAL").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!("lazy pages: VICTORY_LAZY_REVEAL=0, every mapping is shown to the card at once");
+        }
+        on
+    })
 }
 
 fn wanted(page: usize) -> bool {
@@ -484,7 +505,7 @@ pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
             };
         }
     }
-    let kind = |k: usize| (was[k] & (BOUND | REAL) == BOUND | REAL, wanted(first + k));
+    let kind = |k: usize| (was[k] & (BOUND | REAL) == BOUND | REAL, wanted(first + k) || !hides());
     let mut ok = true;
     let mut k = 0;
     while k < was.len() {

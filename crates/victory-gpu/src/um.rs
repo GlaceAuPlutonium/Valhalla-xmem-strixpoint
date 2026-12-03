@@ -507,11 +507,16 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
         );
         return None;
     }
+    // `VICTORY_CARD_KEPT_MB` (Valhalla-xmem): the card memory kept for the
+    // host's own resources (12 GiB without it); the rest of what the CPU
+    // reaches is room for title memory.
+    let kept = std::env::var("VICTORY_CARD_KEPT_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(CARD_KEPT_FOR_HOST, |mb| mb << 20);
     Some((
         kind as u32,
-        reached
-            .saturating_sub(CARD_KEPT_FOR_HOST)
-            .max(CARD_FOR_TITLE_AT_LEAST),
+        reached.saturating_sub(kept).max(CARD_FOR_TITLE_AT_LEAST),
     ))
 }
 
@@ -1237,6 +1242,7 @@ pub fn alias(id: u32, offset: u64, len: usize, at: usize) -> bool {
 }
 
 fn map(id: u32, offset: u64, len: usize, at: usize, protection: u32) -> bool {
+    crate::host::card_idle_for_mapping();
     let Some(um) = get() else {
         return false;
     };
@@ -1351,6 +1357,7 @@ fn forget(um: &Um, state: &mut State, at: usize, len: usize) {
 }
 
 pub fn unalias(at: usize, len: usize) -> bool {
+    crate::host::card_idle_for_mapping();
     let Some(um) = get() else {
         return false;
     };
