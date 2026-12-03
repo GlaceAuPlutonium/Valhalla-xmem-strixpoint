@@ -34,6 +34,10 @@ pub(super) enum Kind {
     /// Where a thread of the title's was: `a` the instruction, the stack
     /// what on its stack may be return addresses.
     Sample,
+    /// Async-compute diagnosis (Valhalla-xmem): what the line did for a
+    /// title queue, in the queue's order; the stack field is the queue's tag
+    /// ([`line`]), `a` and `b` depend on the name.
+    Line,
 }
 
 /// The `b` of a wait for the card's copy queue.
@@ -336,6 +340,18 @@ pub(crate) fn told(name: &'static str, at: usize, value: u64) {
     if on() {
         let t = ticks();
         put(Kind::Told, name, (t, t), at as u64, value, 0);
+    }
+}
+
+/// Async-compute diagnosis (Valhalla-xmem): the line did `name` for the
+/// title queue tagged `queue` (its kind in the top byte), with `a` and `b`:
+/// "sent" (host fence, parts), "part" (taken along), "wait"/"signal"
+/// (fence, value), "value" (a wait for memory), "present".
+#[inline(always)]
+pub(crate) fn line(name: &'static str, queue: u32, a: u64, b: u64) {
+    if on() {
+        let t = ticks();
+        put(Kind::Line, name, (t, t), a, b, queue);
     }
 }
 

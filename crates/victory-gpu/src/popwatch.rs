@@ -72,7 +72,7 @@ struct Job {
     /// The submission that copies it.
     flown: u64,
     ms: u64,
-    causes: [u64; 4],
+    causes: [u64; CAUSES],
     phase: usize,
     /// `crate::list::totals` when the frame was presented.
     counts: [u64; 3],
@@ -218,11 +218,50 @@ pub(crate) fn sent(taken: Taken, flown: u64, frame: u64) {
         taken,
         flown,
         ms: crate::host::now_ms(),
-        causes: crate::descriptor::host::pop_causes(),
+        causes: causes(),
         phase: usize::from(false) + 2 * usize::from(false),
         counts: crate::list::totals(),
     };
     let _ = to.send(job);
+}
+
+/// Counters read at each present, for the deltas logged with a frame
+/// (flicker screening, Valhalla-xmem): see [`CAUSE_NAMES`].
+const CAUSES: usize = 57;
+const CAUSE_NAMES: &str = "null_other kept neutral stale stand_no_old stand_no_view stand_kind stand_no_room st_remapped st_dropped st_due st_unmapped_null late_shown \
+rec_made rec_freed rec_moved rec_stale rec_stood rec_unmade rec_unplaced rec_left res_up res_down_cold res_down_room \
+res_down_touched res_up_seen lazy_binds lazy_unbinds lazy_seen_later lazy_not_seen tex_blank backs_sent bop_sent placed_heap_air placed_card_air step_air copy_settled card_values cpu_values_backs cpu_values_other places_moves places_moved places_waits map_waits staging_waits staging_wait_us waiting_waits waiting_wait_us submit_barriers pace_waits pace_wait_us um_waits um_wait_us empty_shown new_later told_now early_stood";
+
+fn causes() -> [u64; CAUSES] {
+    let mut c = [0u64; CAUSES];
+    let parts: [&[u64]; 16] = [
+        &crate::descriptor::host::pop_causes(),
+        &crate::descriptor::host::pop_more(),
+        &crate::records::pop_counts(),
+        &crate::um::residency::pop_counts(),
+        &crate::um::lazy::pop_counts(),
+        &[crate::draw::HEAP_TEXTURES_BLANK[0].load(Relaxed)],
+        &crate::host::COPY_AIR.each_ref().map(|c| c.load(Relaxed)),
+        &crate::host::CARD_VALUES.each_ref().map(|c| c.load(Relaxed)),
+        &crate::records::PLACES_MOVED.each_ref().map(|c| c.load(Relaxed)),
+        &[crate::queue::MAP_WAITS.load(Relaxed)],
+        &crate::host::STAGING_WAITS.each_ref().map(|c| c.load(Relaxed)),
+        &crate::host::WAITING_WAITS.each_ref().map(|c| c.load(Relaxed)),
+        &[crate::host::SUBMIT_BARRIERS.load(Relaxed)],
+        &crate::host::PACE_WAITS.each_ref().map(|c| c.load(Relaxed)),
+        &crate::host::UM_WAITS.each_ref().map(|c| c.load(Relaxed)),
+        &[
+            crate::descriptor::host::EMPTY_SHOWN.load(Relaxed),
+            crate::descriptor::host::NEW_LATER.load(Relaxed),
+            crate::descriptor::TOLD_NOW.load(Relaxed),
+            crate::records::EARLY_STOOD.load(Relaxed),
+        ],
+    ];
+    // (No more than CAUSES values: an extra one is left out, not a panic.)
+    for (slot, &v) in c.iter_mut().zip(parts.iter().flat_map(|p| p.iter())) {
+        *slot = v;
+    }
+    c
 }
 
 /// What was seen of the frames so far.
@@ -240,7 +279,7 @@ struct Seen {
 struct Picture {
     frame: u64,
     ms: u64,
-    causes: [u64; 4],
+    causes: [u64; CAUSES],
     phase: usize,
     counts: [u64; 3],
     rgb: Vec<u8>,
@@ -446,6 +485,16 @@ fn watch(from: &mpsc::Receiver<Job>) {
             let lone = lone(&before.half, &now.half, &after.half);
             side.lone += lone.len() as u64;
             side.lone_frames += u64::from(!lone.is_empty());
+            // Every 25th frame a line whatever it shows: the control group.
+            if now.frame.is_multiple_of(25) {
+                let since: Vec<u64> =
+                    now.causes.iter().zip(&first.causes).map(|(a, b)| a.saturating_sub(*b)).collect();
+                tracing::info!(
+                    "pop watch control: frame {} at {:.2} s: {blips} blips; counters ({CAUSE_NAMES}) {since:?}",
+                    now.frame,
+                    now.ms as f64 / 1e3
+                );
+            }
             if blips > 0 || lone.len() > 1 || steps.is_some_and(|s| s > 0) {
                 let since: Vec<u64> = now
                     .causes

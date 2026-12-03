@@ -57,6 +57,16 @@ pub(crate) fn listed(n: u64) -> bool {
         || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
 }
 
+/// As the `go` file does, from F4 (the panel's hotkeys): frames `frame`+3
+/// and +6 are saved and listed ([`listed`]). Nothing without a capture folder.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn ask(frame: u64) {
+    if folder().is_some() {
+        ASKED.store(frame, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(frame, "capture asked for (F4): frames {} and {}", frame + 3, frame + 6);
+    }
+}
+
 /// The frame that found the `go` file ([`listed`]).
 static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 

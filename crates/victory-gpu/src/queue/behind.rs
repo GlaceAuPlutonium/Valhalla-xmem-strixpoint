@@ -107,6 +107,9 @@ pub(super) trait Work: Send {
     /// Told just before [`Work::go`] of a submission: the highest mark of
     /// what it is made of and of the waits its queue went past.
     fn marked(&mut self, _mark: u64) {}
+    /// Async-compute diagnosis (Valhalla-xmem): it is done next for
+    /// `queue`, in that queue's order (the timeline notes it).
+    fn note(&self, _queue: usize) {}
 }
 
 struct Entry<W> {
@@ -419,6 +422,7 @@ impl<W: Work> Lane<W> {
             self.moved.notify_all();
             return true;
         }
+        entry.what.note(entry.queue);
         // What follows it in its queue, if that can go with it. (Nobody else
         // takes anything out, and what comes in goes to the end.)
         while runs > 0 && !forced {
@@ -491,6 +495,41 @@ impl<W: Work> Lane<W> {
 }
 
 type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>;
+
+/// Async-compute diagnosis (Valhalla-xmem): a title queue's tag in the
+/// timeline, its kind in the top byte (0 direct, 2 compute, 3 copy) and bits
+/// of its address below.
+#[cfg(feature = "diagnostics")]
+fn line_writes(lists: &[crate::list::Detached]) -> Vec<usize> {
+    if !crate::timeline::on() {
+        return Vec::new();
+    }
+    lists
+        .iter()
+        .flat_map(|l| l.host().written_places())
+        .collect()
+}
+
+/// The submission just sent for `queue` (its host fence), of `parts`, and
+/// the places its lists write when they have run.
+#[cfg(feature = "diagnostics")]
+fn line_sent(queue: usize, parts: u64, written: &[usize]) {
+    if !crate::timeline::on() {
+        return;
+    }
+    let tag = line_tag(queue);
+    let fence = crate::host::SIGNALLED.load(Relaxed);
+    crate::timeline::line("sent", tag, fence, parts);
+    for &at in written {
+        crate::timeline::line("write", tag, at as u64, fence);
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn line_tag(queue: usize) -> u32 {
+    let kind = if queue == 0 { 0xff } else { super::queue(queue as This).kind & 0xff };
+    (kind << 24) | ((queue >> 4) as u32 & 0x00ff_ffff)
+}
 
 /// What the title's queues put in the line.
 enum Job {
@@ -612,6 +651,26 @@ impl Work for Job {
         matches!(self, Job::Run(..) | Job::Joined(..) | Job::Lists(..))
     }
 
+    fn note(&self, queue: usize) {
+        #[cfg(feature = "diagnostics")]
+        if crate::timeline::on() {
+            let tag = line_tag(queue);
+            match self {
+                Job::Wait(fence, value) => crate::timeline::line("wait", tag, *fence as u64, *value),
+                Job::Signal(fence, value) => crate::timeline::line("signal", tag, *fence as u64, *value),
+                Job::Value(wait) => {
+                    let (address, bytes) = wait.place();
+                    crate::timeline::line("value", tag, address as u64, bytes as u64);
+                }
+                Job::Run(..) | Job::Joined(..) => crate::timeline::line("part", tag, 0, 0),
+                Job::Present(..) => crate::timeline::line("present", tag, 0, 0),
+                Job::Lists(..) | Job::Map(..) => {}
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = queue;
+    }
+
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
         let (most, most_lists) = crate::host::JOINS;
         if most < 2 {
@@ -655,6 +714,9 @@ impl Work for Job {
                 }
             }
             Job::Joined(..) | Job::Present(..) | Job::Lists(..) | Job::Map(..) => return Err(next),
+        }
+        if let Job::Run(queue, ..) | Job::Joined(queue, ..) = self {
+            next.note(*queue);
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
@@ -709,10 +771,14 @@ impl Work for Job {
                 crate::capture::op(queue, || {
                     format!("RUN submission of {} lists (its thread's)", order.len())
                 });
+                #[cfg(feature = "diagnostics")]
+                let written = line_writes(&lists);
                 match crate::host::host() {
                     Some(host) => host.execute_late(lists, order),
                     None => drop(lists),
                 }
+                #[cfg(feature = "diagnostics")]
+                line_sent(queue, 1, &written);
                 QUEUED.fetch_sub(1, Relaxed);
             }
             Job::Joined(queue, lists, order, parts, signals) => {
@@ -725,10 +791,14 @@ impl Work for Job {
                         order.len()
                     )
                 });
+                #[cfg(feature = "diagnostics")]
+                let written = line_writes(&lists);
                 match crate::host::host() {
                     Some(host) => host.execute_parts(lists, order, &parts),
                     None => drop(lists),
                 }
+                #[cfg(feature = "diagnostics")]
+                line_sent(queue, 1 + parts.len() as u64, &written);
                 // (A part that had no list is one all the same.)
                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
                 for (fence, value) in signals {
@@ -762,6 +832,12 @@ impl Work for Job {
                     });
                     super::show_planes(&texture.texture, state, over, shown);
                 }
+                // What the card has to have run before the title is let go
+                // two presents on (`present`, `VICTORY_PRESENT_PACE`).
+                PRESENTED_FENCE.store(
+                    crate::host::SIGNALLED.load(std::sync::atomic::Ordering::Acquire),
+                    Relaxed,
+                );
                 QUEUED.fetch_sub(1, Relaxed);
             }
         }
@@ -988,7 +1064,24 @@ pub(super) fn present(
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(FRAMES_MOST);
+    // Flicker diagnosis (Valhalla-xmem), `VICTORY_PRESENT_PACE=1`: the
+    // present before this one has been sent; the title goes on only once the
+    // card has run that frame too, as on the console, where the title may
+    // reuse what a frame two presents back read (here the card reads title
+    // memory itself, not a copy taken at submission).
+    if present_pace() {
+        crate::host::card_ran_value(PRESENTED_FENCE.load(Relaxed));
+    }
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+}
+
+/// The host fence value signalled when the newest present was shown.
+static PRESENTED_FENCE: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_PRESENT_PACE=1` ([`present`]).
+fn present_pace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRESENT_PACE").is_some_and(|v| v == "1"))
 }
 
 /// For the frame-rate line.

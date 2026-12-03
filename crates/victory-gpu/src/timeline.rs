@@ -33,7 +33,7 @@ pub use hooks::import;
 pub use record::{Span, span};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) use record::{
-    called, card_wait, frequency, on, polled, presented, sent, ticks, title_thread, told,
+    called, card_wait, frequency, line, on, polled, presented, sent, ticks, title_thread, told,
 };
 
 /// A span of ours: from where it is made until it is dropped.

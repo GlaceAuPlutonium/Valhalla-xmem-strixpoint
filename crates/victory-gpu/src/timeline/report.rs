@@ -348,7 +348,7 @@ impl Trace {
                     trace.spans.entry(e.thread).or_default().push(i);
                 }
                 Kind::Frame => trace.frames.push((e.t1, e.thread)),
-                Kind::Told | Kind::Poll | Kind::Sample => {}
+                Kind::Told | Kind::Poll | Kind::Sample | Kind::Line => {}
             }
         }
         for waits in trace.waits.values_mut() {
@@ -875,6 +875,14 @@ pub(super) fn chrome(
         let (pid, tid, cpu) = (1, e.thread, e.cpu);
         match e.kind {
             Kind::Wake => {}
+            Kind::Line => write!(
+                out,
+                ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"line\",\"name\":\"{}\",\"args\":{{\"q\":{},\"a\":{},\"b\":{}}}}}",
+                escaped(e.name),
+                e.stack,
+                e.a,
+                e.b
+            )?,
             Kind::Told => write!(
                 out,
                 ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"told\",\"name\":\"{}\",\"args\":{{\"at\":\"{:#x}\",\"value\":\"{:#x}\"}}}}",

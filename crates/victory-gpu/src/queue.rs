@@ -330,6 +330,10 @@ const TIMESTAMP_FREQUENCY: u64 = 100_000_000;
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Written {
     Value(u64),
+    /// A value the card stored itself, at its place in the list, as the
+    /// console's GPU does ([`crate::host::HostList::card_value`]): nothing is
+    /// left to store once the list has run.
+    Card(u64),
     /// The GPU clock: [`TIMESTAMP_FREQUENCY`] ticks per second since the
     /// process started (our GPU work is done on the CPU's timeline).
     GpuTimestamp,
@@ -341,6 +345,7 @@ impl Written {
     /// Stores the low `bytes` (4 or 8) of the value at `at`.
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
         let value = match self {
+            Written::Card(_) => return,
             Written::Value(v) => v,
             Written::GpuTimestamp => {
                 static START: std::sync::OnceLock<crate::clock::Instant> =
@@ -591,6 +596,16 @@ pub(crate) struct PageBatch {
 /// Bytes per mapped page.
 const PAGE: u64 = 64 << 10;
 
+/// `VICTORY_MAP_SETTLE=1` ([`copy_page_mappings`]).
+fn map_settle() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MAP_SETTLE").is_some_and(|v| v == "1"))
+}
+
+/// Since the start: page mappings of the title's that waited for the
+/// submissions on the card ([`map_settle`]).
+pub(crate) static MAP_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
 /// pages of a pool (memory the title mapped physical pages into) at the
 /// batches' addresses. The title streams textures into pool pages
@@ -651,6 +666,14 @@ extern "system" fn copy_page_mappings(
     }
     let planned = plan(&gathered);
     let apply: Box<dyn FnOnce() + Send> = Box::new(move || {
+        // Valhalla-xmem (flicker): the console maps the pages when the work
+        // before this on the queue has run on the card. `queue_drained`
+        // only has it handed to Vulkan; mapping title memory changes what
+        // the card sees there at once, under submissions still running.
+        // `VICTORY_MAP_SETTLE=1` waits until they have landed.
+        if map_settle() && crate::host::wait_landed() {
+            MAP_WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let done = match crate::host::host() {
             Some(host) => host.queue_drained(planned),
             None => planned(),
