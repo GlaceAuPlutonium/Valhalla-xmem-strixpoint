@@ -148,6 +148,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 #[cfg(windows)]
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
+    /// What became of its ray queries (`VICTORY_HW_RT=1`; empty without it):
+    /// the root slots its host structures are bound at ([`crate::hwrt`]).
+    pub(crate) ray_queries: victory_shader::emit::RayQueries,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
@@ -222,7 +225,8 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let (host, ray_queries) = crate::shader_cache::host_shader(container)?;
+    crate::hwrt::note_program(container, &ray_queries);
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => {
@@ -244,6 +248,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
     Ok(Translated {
         host,
+        ray_queries,
         threads,
         used,
         tables,
@@ -457,8 +462,17 @@ const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 struct NativeGraphics {
     key: u64,
     state: victory_shader::native::RenderState,
-    made: OnceLock<(host::Bound, Result<Arc<make::Pending>, &'static str>)>,
-    other: std::sync::atomic::AtomicBool,
+    fixed_triangle: bool,
+    variants: OnceLock<Box<NativeVariant>>,
+}
+
+// Each cell belongs to the title pipeline. A command list can borrow one
+// variant while another list adds or compiles a different target layout.
+#[cfg(windows)]
+struct NativeVariant {
+    bound: host::Bound,
+    made: Result<Arc<make::Pending>, &'static str>,
+    next: OnceLock<Box<NativeVariant>>,
 }
 
 /// Stage names, in description order.
@@ -488,14 +502,14 @@ pub(crate) fn bound(this: This) {
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
-#[cfg(windows)]
+#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
     let p = pipeline(this);
     if let Some(n) = &p.native {
-        return make::ready(n.made.get()?.1.as_ref().ok()?);
+        return make::ready(n.variants.get()?.made.as_ref().ok()?);
     }
     make::ready(&p.host)
 }
@@ -514,6 +528,7 @@ pub(crate) fn create_native_graphics(
     vertex: &[u8],
     pixel: Option<&[u8]>,
     state: victory_shader::native::RenderState,
+    fixed_triangle: bool,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
@@ -533,8 +548,8 @@ pub(crate) fn create_native_graphics(
         native: Some(Box::new(NativeGraphics {
             key,
             state,
-            made: OnceLock::new(),
-            other: std::sync::atomic::AtomicBool::new(false),
+            fixed_triangle,
+            variants: OnceLock::new(),
         })),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
@@ -543,66 +558,78 @@ pub(crate) fn create_native_graphics(
 }
 
 #[cfg(windows)]
-pub(crate) fn is_native_graphics(this: This) -> bool {
-    !this.is_null() && pipeline(this).native.is_some()
+pub(crate) fn fixed_triangle(this: This) -> bool {
+    !this.is_null()
+        && pipeline(this)
+            .native
+            .as_ref()
+            .is_some_and(|n| n.fixed_triangle)
 }
 
 #[cfg(windows)]
-pub(crate) fn native_bind(this: This, bound: impl Fn() -> host::Bound) -> bool {
+pub(crate) fn host_pipeline_for_draw<'a>(
+    this: This,
+    bound: &host::Bound,
+) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
     let p = pipeline(this);
-    let Some(n) = &p.native else { return true };
-    let mut now = None;
-    let (first, made) = n.made.get_or_init(|| {
-        let b = bound();
-        now = Some(b.clone());
-        let made = host::GraphicsState::from_render_state(&n.state, &b).map(|g| {
-            let pending = Arc::new(make::Pending::new(p.shaders.clone(), Some(Box::new(g))));
-            make::early(&pending, false);
-            pending
-        });
-        match &made {
-            Ok(_) => {
-                crate::device::NATIVE_GRAPHICS[0]
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                tracing::info!(
-                    targets = ?b.targets.iter().map(|f| f.0).collect::<Vec<_>>(),
-                    depth = b.depth.0,
-                    samples = b.samples,
-                    topology = b.topology,
-                    "P.4: 0x1c8 pipeline 1c8_{:016x} started at its first draw",
-                    n.key
-                );
+    let Some(n) = &p.native else {
+        return make::ready(&p.host);
+    };
+    let variant = n.variant(&p.shaders, bound);
+    make::ready(variant.made.as_ref().ok()?)
+}
+
+#[cfg(windows)]
+impl NativeGraphics {
+    fn variant(&self, shaders: &[Arc<Shader>], bound: &host::Bound) -> &NativeVariant {
+        let mut cell = &self.variants;
+        loop {
+            let variant = cell.get_or_init(|| {
+                Box::new(NativeVariant {
+                    bound: bound.clone(),
+                    made: self.make_variant(shaders, bound),
+                    next: OnceLock::new(),
+                })
+            });
+            if variant.bound == *bound {
+                return variant;
             }
-            Err(why) => {
-                crate::device::NATIVE_GRAPHICS[1]
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
+            cell = &variant.next;
+        }
+    }
+
+    fn make_variant(
+        &self,
+        shaders: &[Arc<Shader>],
+        bound: &host::Bound,
+    ) -> Result<Arc<make::Pending>, &'static str> {
+        use std::sync::atomic::Ordering;
+        let state =
+            host::GraphicsState::from_render_state(&self.state, bound).inspect_err(|why| {
+                crate::device::NATIVE_GRAPHICS[1].fetch_add(1, Ordering::Relaxed);
+                static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
                 let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
                 if !seen.contains(why) {
-                    seen.push(why);
+                    seen.push(*why);
                     tracing::warn!(
-                        key = format_args!("{:016x}", n.key),
-                        "P.4: a 0x1c8 pipeline's state refused: {why} (logged once a reason)"
+                        key = format_args!("{:016x}", self.key),
+                        "0x1c8 target state refused: {why}"
                     );
                 }
-            }
-        }
-        (b, made)
-    });
-    if made.is_err() {
-        return false;
-    }
-    let same = match now {
-        Some(_) => true,
-        None => *first == bound(),
-    };
-    if !same && !n.other.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        tracing::warn!(
-            key = format_args!("{:016x}", n.key),
-            "P.4: a 0x1c8 pipeline drawn into other targets than at its first draw: those draws dropped"
+            })?;
+        let pending = Arc::new(make::Pending::new(shaders.to_vec(), Some(Box::new(state))));
+        make::early(&pending, false);
+        crate::device::NATIVE_GRAPHICS[0].fetch_add(1, Ordering::Relaxed);
+        tracing::info!(
+            key = format_args!("{:016x}", self.key),
+            ?bound,
+            "queued native graphics variant"
         );
+        Ok(pending)
     }
-    same
 }
 
 /// Host pipelines queued and not made yet.
@@ -993,6 +1020,8 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+#[cfg(any(windows, test))]
+mod flush;
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]

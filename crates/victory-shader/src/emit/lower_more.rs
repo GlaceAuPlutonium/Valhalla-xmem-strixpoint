@@ -2745,7 +2745,7 @@ impl<'a> Lower<'a> {
         } else if let Dpp::Row { ctrl, .. } = dpp
             && self.helpers_read(quad)
         {
-            self.quad_read(x, [0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8))
+            self.quad_read_guarded(x, [0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8))
         } else {
             self.read_lane(x, safe_src)
         };
@@ -6095,8 +6095,17 @@ impl<'a> Lower<'a> {
             }
             // shortcut: stores are taken to write all four channels of a
             // float format (the console converts by the view's format).
-            // One channel goes into a view the program also counts in.
-            let counter = *dmask == 1 && self.is_counter(src);
+            // A view the program also counts in is one 32-bit integer
+            // channel (`is_counter`): the store writes channel 0 (the
+            // first data register: the channels the mask names, packed in
+            // order) as that integer, whatever else the mask names; the
+            // format has no other channel to take them. A mask without
+            // channel 0 writes none the format has; whether the console
+            // keeps the texel or writes 0 there is not settled: refused.
+            let counter = self.is_counter(src);
+            if counter && *dmask & 1 == 0 {
+                return Err("an image store to a counter without its channel");
+            }
             // The first one, two or three channels (R, RG, RGB): the data
             // holds those, packed; a view of a format with that many has no
             // others to keep (the title's own compute programs, P.4, write
@@ -6133,7 +6142,9 @@ impl<'a> Lower<'a> {
                 let v = inst.read(Reg::V(reg)).ok_or("image store data")?;
                 let x = self.i32_of(v)?;
                 // A 16-bit integer, extended by the view's sign: the same
-                // number either way only if it is known to be small.
+                // number either way only if it is known to be small (and,
+                // the register holding channel 1 too in its high half when
+                // the mask names it, known whole).
                 if *d16 && !self.s.m.int_k(x).is_some_and(|(_, k)| k < 0x8000) {
                     return Err("a 16-bit image store of one channel");
                 }
@@ -8341,12 +8352,24 @@ impl<'a> Lower<'a> {
         while let Some((v, b, i)) = self.pending_masks.pop() {
             let phi = &p.blocks[b].phis[i];
             let offset = p.blocks[b].offset;
+            if crate::envs::var_os("VICTORY_HW_RT_WHY").is_some_and(|v| v == "3") {
+                eprintln!(
+                    "HWRT-FILL mask join {:?} reg {:?} in IR block {b} (offset {offset:#x}), preds {:?}",
+                    phi.value,
+                    phi.reg,
+                    p.blocks[b].preds
+                );
+            }
             let args = st
                 .phi_masks
                 .get(&phi.value)
                 .ok_or_else(|| unsupported(offset, "a lane-mask join of an untracked mask"))?;
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                // (a lifted query's header has no back edge left)
+                if self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q) {
+                    continue;
+                }
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let x = match self.boolean(args[n], qb) {
@@ -8393,6 +8416,9 @@ impl<'a> Lower<'a> {
             let mut incoming = Vec::new();
             let mut failed = false;
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                if self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q) {
+                    continue;
+                }
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
@@ -8547,6 +8573,22 @@ impl<'a> Lower<'a> {
         }
         if !retries.is_empty() {
             return Err(Stop::Retry(retries));
+        }
+        // A merged query's selector: which query brought each edge (none: a miss).
+        for (midx, phi_v) in std::mem::take(&mut self.rq_merge_phis) {
+            let mq = &self.rq.merged_queries[midx];
+            let b = mq.merge_block;
+            let mut incoming = Vec::new();
+            for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                if self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q) {
+                    continue;
+                }
+                let Some(qb) = self.tail[q] else { continue };
+                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                let tag = mq.pred_query[n].map_or(u32::MAX, |qi| qi as u32);
+                incoming.push((self.s.m.i32(tag), qb));
+            }
+            self.s.m.set_phi(phi_v, incoming);
         }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);

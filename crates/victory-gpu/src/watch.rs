@@ -1601,12 +1601,22 @@ fn touched(at: usize, rip: usize) -> bool {
     let run = crate::um::lazy::contiguous(page, 16 * BLOCK);
     let mut ahead = 0;
     for next in (page + BLOCK..page + run).step_by(BLOCK) {
-        if crate::um::lazy::pending(next) && touch(next) {
+        if crate::um::lazy::pending(next) && !crate::um::residency::watched(next) && touch(next) {
             ahead += 1;
         }
     }
     crate::um::lazy::touched_ahead(ahead);
     true
+}
+
+pub(crate) fn retire(at: usize) -> bool {
+    const K64: usize = 64 << 10;
+    let (first, last) = (at / BLOCK, (at + K64).div_ceil(BLOCK));
+    let g = guards_shared();
+    if PROTECTED.any(first, last) || g.kernel.iter().any(|&(a, b)| a < last && first < b) {
+        return false;
+    }
+    crate::um::lazy::retire(at)
 }
 
 pub(crate) fn written_through(at: usize, len: usize) {
@@ -2814,6 +2824,9 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    // (Host ray-tracing structures filed at that address go; hardware ray
+    // tracing only.)
+    crate::hwrt::title_memory_freed(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -2841,6 +2854,13 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // (Host ray-tracing structures filed at that address go, hardware ray
+    // tracing only; a whole allocation by its extent, as no budget evicts
+    // them.)
+    if crate::hwrt::requested() {
+        let len = if len != 0 { len } else { allocation_end(at, at) - at };
+        crate::hwrt::title_memory_freed(at, len);
+    }
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {

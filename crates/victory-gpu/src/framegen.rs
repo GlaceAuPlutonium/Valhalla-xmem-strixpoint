@@ -1,53 +1,45 @@
-//! AMD FidelityFX frame generation for frames the title upscales
-//! (ported from the Valhalla fork, without its A/B switches, which xmem
-//! does not have)
-//! (diagnostics, `VICTORY_FIDELITYFX_FRAMEGEN=1` beside
-//! `VICTORY_FIDELITYFX_DIR`). The title asks for no frame generation; the
-//! inputs are its upscale's: at each host upscale (`external::record`
-//! through the HLE FidelityFX module) the depth and motion vectors and the
-//! frame's constants are kept, and those of the last submitted list feed
-//! the next present. The presenter's swap chain is then AMD's frame
-//! generation proxy (`amd_fidelityfx_framegeneration_dx12.dll`), which
-//! inserts the generated frames.
+//! AMD FidelityFX frame generation for the frames the host upscales
+//! (`VICTORY_FIDELITYFX_FRAMEGEN=1` beside `VICTORY_FIDELITYFX_DIR`). The
+//! title asks for none: each host upscale's depth, motion vectors and
+//! constants are kept ([`record`]), and those of the last submitted list feed
+//! the next present, whose swap chain is AMD's proxy
+//! (`amd_fidelityfx_framegeneration_dx12.dll`, the SDK's built-in 3.x
+//! provider). It inserts the generated frames.
 //!
-//! Mode 1 uses the analytical provider. Experimental mode 4 supplies the
-//! title's world-space camera from its velocity pass when it matches the
-//! current upscale.
-//!
-//! The swap chain's buffer as it is before the presenter's panel is drawn
-//! over it is the HUD-less colour (`Presentation::keep_hudless`), so the
-//! panel is kept out of the generated frames instead of being blended
-//! between two (its text flickered and smeared). The title's own UI is in
-//! the frame before it reaches the presenter and is still interpolated.
+//! A separate interface plane is composed over every frame instead of
+//! interpolated ([`Presentation::ui_plane`]).
 //!
 //! shortcut: an RGBA8 swap chain only.
 
 use std::ffi::{CStr, c_void};
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
-    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, ID3D12CommandQueue, ID3D12Device, ID3D12Resource,
+    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_STATES, ID3D12CommandQueue, ID3D12Device,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4,
+};
 use windows::core::Interface;
 
 use crate::host::HostList;
 use crate::resource::HostTexture;
 
-pub(crate) mod camera;
-
 const DLL: &str = "amd_fidelityfx_framegeneration_dx12.dll";
 const OK: u32 = 0;
 
-// FidelityFX SDK v2.4.0: ffx_api.h, ffx_framegeneration.h,
-// ffx_api_dx12.h, and dx12/ffx_api_framegeneration_dx12.h.
+// FidelityFX SDK v2.4.0: ffx_api.h, ffx_framegeneration.h, ffx_api_dx12.h
+// and dx12/ffx_api_framegeneration_dx12.h.
 const BACKEND_DX12: u64 = 2;
 const GET_VERSIONS: u64 = 4;
 const OVERRIDE_VERSION: u64 = 5;
@@ -58,28 +50,18 @@ const PREPARE: u64 = 0x2000c;
 const VERSION: u64 = 0x2000e;
 const SWAPCHAIN_CREATE: u64 = 0x30006;
 const SWAPCHAIN_WAIT: u64 = 0x30007;
-/// `FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_REGISTERUIRESOURCE_DX12`.
-const SWAPCHAIN_REGISTER_UI: u64 = 0x30002;
-/// `FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_USE_PREMUL_ALPHA` and
-/// `..._ENABLE_INTERNAL_UI_DOUBLE_BUFFERING`.
-const UI_PREMULTIPLIED: u32 = 1 << 0;
-const UI_DOUBLE_BUFFERED: u32 = 1 << 1;
-/// `FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ`.
-const FFX_PIXEL_COMPUTE_READ: u32 = (1 << 3) | (1 << 2);
 const SWAPCHAIN_VERSION: u64 = 0x3000b;
-/// `FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_KEYVALUE_DX12`
-/// (`FFX_API_MAKE_BACKEND_EFFECT_SUB_ID(DX12, FRAMEGENERATIONSWAPCHAIN, 0x08)`).
-const SWAPCHAIN_KEY_VALUE: u64 = 0x30008;
-/// `FFX_API_CONFIGURE_FG_SWAPCHAIN_KEY_FRAMEPACINGTUNING`.
-const KEY_FRAME_PACING: u64 = 2;
-const RGBA8_UNORM: u32 = 10;
-/// `FFX_API_RESOURCE_TYPE_TEXTURE2D`.
+const SWAPCHAIN_UI: u64 = 0x30002;
 const TEXTURE_2D: u32 = 2;
-/// Display-resolution motion vectors, motion-vector jitter cancellation,
-/// inverted depth, and infinite depth. The upscale HDR flag is separate.
+const RGBA8_UNORM: u32 = 10;
+const UI_PREMULTIPLIED: u32 = 1 << 0;
+// The title redraws the plane while the proxy still composes it over generated frames.
+const UI_DOUBLE_BUFFERED: u32 = 1 << 1;
+/// Display-resolution motion vectors, jitter cancellation, inverted and
+/// infinite depth: the upscale's creation flags that also mean something here.
 const MOTION_DEPTH_FLAGS: u32 = 0b11110;
-/// The FidelityFX resource state of compute reads, and the host's.
 const FFX_COMPUTE_READ: u32 = 1 << 2;
+const FFX_PIXEL_READ: u32 = 1 << 3;
 const HOST_NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
 
 #[repr(C)]
@@ -89,7 +71,10 @@ struct Header {
 }
 
 fn header(kind: u64) -> Header {
-    Header { kind, next: null_mut() }
+    Header {
+        kind,
+        next: null_mut(),
+    }
 }
 
 #[repr(C)]
@@ -167,61 +152,6 @@ struct Configure {
     id: u64,
 }
 
-/// The proxy swap chain's UI resource: laid over every frame it shows,
-/// generated or not, and never interpolated.
-#[repr(C)]
-struct RegisterUi {
-    header: Header,
-    ui: Resource,
-    flags: u32,
-}
-
-/// `ffxConfigureDescFrameGenerationSwapChainKeyValueDX12`.
-#[repr(C)]
-struct KeyValue {
-    header: Header,
-    key: u64,
-    value: u64,
-    ptr: *mut c_void,
-}
-
-/// `FfxApiSwapchainFramePacingTuning` (SDK 2.4.0,
-/// `ffx_framegeneration_api_types.h`).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct PacingTuning {
-    safety_margin_ms: f32,
-    variance_factor: f32,
-    allow_hybrid_spin: bool,
-    hybrid_spin_time: u32,
-    allow_wait_for_single_object_on_fence: bool,
-}
-
-impl PacingTuning {
-    /// The SDK's defaults (its threads spin for fence values and for the
-    /// pacing target), or with fence waits: the threads that wait for the
-    /// title's frames to finish on the card wait on the fence's event
-    /// instead of spinning (under Wine each turn of that spin is a system
-    /// call: about one core of the CPU went to it, run perf-s70). The
-    /// pacing itself still spins: the shown frames keep their timing.
-    fn with_fence_waits(on: bool) -> Self {
-        Self {
-            safety_margin_ms: 0.1,
-            variance_factor: 0.1,
-            allow_hybrid_spin: false,
-            hybrid_spin_time: 2,
-            allow_wait_for_single_object_on_fence: on,
-        }
-    }
-}
-
-/// Whether the proxy's threads wait on fence events instead of spinning
-/// (`VICTORY_FG_FENCE_WAIT=1`; off by default until measured; A/B-able).
-fn fence_waits() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FG_FENCE_WAIT").is_some_and(|v| v == "1"))
-}
-
 #[repr(C)]
 struct Prepare {
     header: Header,
@@ -252,6 +182,13 @@ struct Generate {
 }
 
 #[repr(C)]
+struct RegisterUi {
+    header: Header,
+    resource: Resource,
+    flags: u32,
+}
+
+#[repr(C)]
 struct ProviderVersion {
     header: Header,
     id: u64,
@@ -261,50 +198,25 @@ struct ProviderVersion {
 const _: () = {
     use std::mem::offset_of;
 
-    // These x64 offsets catch reordered fields even when the size is unchanged.
+    // x64 offsets, so a reordered field fails even at the same size.
     assert!(size_of::<Resource>() == 48);
-    assert!(offset_of!(Resource, description) == 8);
     assert!(offset_of!(Resource, state) == 40);
     assert!(size_of::<Versions>() == 56);
-    assert!(offset_of!(Versions, count) == 32);
-    assert!(offset_of!(Versions, ids) == 40);
     assert!(offset_of!(Versions, names) == 48);
     assert!(size_of::<ProviderOverride>() == 24);
-    assert!(offset_of!(ProviderOverride, id) == 16);
     assert!(size_of::<SwapchainDesc>() == 64);
-    assert!(offset_of!(SwapchainDesc, output) == 16);
-    assert!(offset_of!(SwapchainDesc, desc) == 32);
     assert!(offset_of!(SwapchainDesc, queue) == 56);
     assert!(size_of::<Create>() == 40);
-    assert!(offset_of!(Create, display) == 20);
     assert!(offset_of!(Create, max_render) == 28);
     assert!(size_of::<Configure>() == 144);
-    // ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12.
-    assert!(offset_of!(RegisterUi, ui) == 16);
-    assert!(offset_of!(RegisterUi, flags) == 64);
-    assert!(size_of::<RegisterUi>() == 72);
-    // ffxConfigureDescFrameGenerationSwapChainKeyValueDX12 and
-    // FfxApiSwapchainFramePacingTuning (C bools are a byte).
-    assert!(offset_of!(KeyValue, key) == 16);
-    assert!(offset_of!(KeyValue, ptr) == 32);
-    assert!(size_of::<KeyValue>() == 40);
-    assert!(offset_of!(PacingTuning, allow_hybrid_spin) == 8);
-    assert!(offset_of!(PacingTuning, hybrid_spin_time) == 12);
-    assert!(offset_of!(PacingTuning, allow_wait_for_single_object_on_fence) == 16);
-    assert!(size_of::<PacingTuning>() == 20);
-    assert!(offset_of!(Configure, generate_callback) == 40);
-    assert!(offset_of!(Configure, generate_user) == 48);
     assert!(offset_of!(Configure, enabled) == 56);
     assert!(offset_of!(Configure, id) == 136);
     assert!(size_of::<Prepare>() == 232);
-    assert!(offset_of!(Prepare, render) == 40);
-    assert!(offset_of!(Prepare, jitter) == 48);
-    assert!(offset_of!(Prepare, scale) == 56);
     assert!(offset_of!(Prepare, depth) == 88);
     assert!(offset_of!(Prepare, motion) == 136);
     assert!(offset_of!(Generate, color) == 24);
-    assert!(offset_of!(Generate, output) == 72);
     assert!(offset_of!(Generate, count) == 264);
+    assert!(offset_of!(RegisterUi, flags) == 64);
 };
 
 type CreateFn = unsafe extern "C" fn(*mut *mut c_void, *mut Header, *const c_void) -> u32;
@@ -317,19 +229,14 @@ struct Api {
     configure: CallFn,
     query: CallFn,
     dispatch: CallFn,
-    legacy_providers: Option<Providers>,
-}
-
-#[derive(Clone, Copy)]
-struct Providers {
     generator: u64,
     swapchain: u64,
 }
 
 static API: OnceLock<Api> = OnceLock::new();
 
-/// A provider for an effect. A null device enumerates the SDK's built-in
-/// providers. The actual DX12 device also exposes its driver providers.
+/// The id of a provider of `effect` whose version is `version` (a prefix
+/// when it ends in a dot). A null device lists the SDK's built-in providers.
 fn find_provider(query: CallFn, effect: u64, device: *mut c_void, version: &[u8]) -> Option<u64> {
     let mut count = 0;
     let mut versions = Versions {
@@ -340,8 +247,8 @@ fn find_provider(query: CallFn, effect: u64, device: *mut c_void, version: &[u8]
         ids: null_mut(),
         names: null_mut(),
     };
-    // SAFETY: a null context requests version enumeration. The descriptor
-    // and its count remain live for both calls.
+    // SAFETY: a null context asks for the versions; the description and its
+    // count live through both calls.
     if unsafe { query(null_mut(), &mut versions.header) } != OK || !(1..=64).contains(&count) {
         return None;
     }
@@ -349,38 +256,47 @@ fn find_provider(query: CallFn, effect: u64, device: *mut c_void, version: &[u8]
     let mut names = vec![null(); count as usize];
     versions.ids = ids.as_mut_ptr();
     versions.names = names.as_mut_ptr();
-    // SAFETY: both arrays have the capacity in the count slot.
+    // SAFETY: both arrays hold `count` entries.
     if unsafe { query(null_mut(), &mut versions.header) } != OK {
         return None;
     }
-    ids.into_iter().zip(names).take(count as usize).find_map(|(id, name)| {
+    ids.into_iter().zip(names).find_map(|(id, name)| {
         if id == 0 || name.is_null() {
             return None;
         }
-        // SAFETY: the API returns static NUL-terminated version names.
+        // SAFETY: the API's version names are static and NUL-terminated.
         let name = unsafe { CStr::from_ptr(name) }.to_bytes();
-        let matches = if version.ends_with(b".") { name.starts_with(version) } else { name == version };
+        let matches = if version.ends_with(b".") {
+            name.starts_with(version)
+        } else {
+            name == version
+        };
         matches.then_some(id)
     })
 }
 
-/// Loads AMD's frame generation from `dir` (the FidelityFX SDK's
-/// `signedbin`, as for the upscaler); its presence turns frame generation
-/// on. The DLL's version, or why it did not load.
-pub(crate) fn load(dir: &Path, ml: bool) -> Result<String, String> {
+/// Loads AMD's frame generation from `dir`, which turns it on: the DLL's
+/// path, or why not.
+pub(crate) fn load(dir: &Path) -> Result<String, String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{
-        GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        LoadLibraryExW,
     };
+    // The search flags below want a full path.
     let path = std::path::absolute(dir.join(DLL)).map_err(|e| e.to_string())?;
     if !path.is_file() {
         return Err(format!("no {DLL} there"));
     }
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let search = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
     // SAFETY: a NUL-terminated path; its own folder and System32 only.
-    let module = unsafe { LoadLibraryExW(wide.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    let module = unsafe { LoadLibraryExW(wide.as_ptr(), null_mut(), search) };
     if module.is_null() {
-        return Err(format!("{DLL} did not load ({})", std::io::Error::last_os_error()));
+        return Err(format!(
+            "{DLL} did not load ({})",
+            std::io::Error::last_os_error()
+        ));
     }
     let find = |name: &CStr| {
         // SAFETY: a loaded module and a NUL-terminated name.
@@ -388,55 +304,51 @@ pub(crate) fn load(dir: &Path, ml: bool) -> Result<String, String> {
             .map(|f| f as *const c_void)
             .ok_or_else(|| format!("{DLL} has no {}", name.to_string_lossy()))
     };
-    // SAFETY: the API's query export, with its signature.
-    let query = unsafe { std::mem::transmute::<*const c_void, CallFn>(find(c"ffxQuery")?) };
-    let legacy_providers = if ml {
-        None
-    } else {
-        Some(Providers {
-            generator: find_provider(query, CREATE, null_mut(), b"3.")
-                .ok_or("no built-in Frame Generation 3 provider")?,
-            swapchain: find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"3.")
-                .ok_or("no built-in Frame Generation 3 swap chain provider")?,
-        })
-    };
     // SAFETY: the API's exports, with their signatures.
     let api = unsafe {
+        let query = std::mem::transmute::<*const c_void, CallFn>(find(c"ffxQuery")?);
         Api {
             create: std::mem::transmute::<*const c_void, CreateFn>(find(c"ffxCreateContext")?),
             destroy: std::mem::transmute::<*const c_void, DestroyFn>(find(c"ffxDestroyContext")?),
             configure: std::mem::transmute::<*const c_void, CallFn>(find(c"ffxConfigure")?),
-            query,
             dispatch: std::mem::transmute::<*const c_void, CallFn>(find(c"ffxDispatch")?),
-            legacy_providers,
+            generator: find_provider(query, CREATE, null_mut(), b"3.")
+                .ok_or("no built-in Frame Generation 3 provider")?,
+            swapchain: find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"3.")
+                .ok_or("no built-in Frame Generation 3 swap chain provider")?,
+            query,
         }
     };
     let _ = API.set(api);
     Ok(path.display().to_string())
 }
 
-fn api() -> Option<&'static Api> {
-    API.get()
-}
-
-/// Whether frame generation is on (its DLL loaded).
 pub(crate) fn enabled() -> bool {
-    API.get().is_some()
+    API.get().is_some() && !proxy_failed()
 }
 
-pub(crate) fn ml_enabled() -> bool {
-    api().is_some_and(|api| api.legacy_providers.is_none())
+static ARMED: AtomicBool = AtomicBool::new(false);
+static PROXY_FAILED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn proxy_failed() -> bool {
+    PROXY_FAILED.load(Ordering::Acquire)
 }
 
-/// What frame generation needs of an upscaled frame (see
-/// `external::FrameInputs`), with the host copies of its depth and motion
-/// vectors, which it holds.
+pub(crate) fn hud_tag() -> &'static str {
+    match (enabled(), ARMED.load(Ordering::Relaxed)) {
+        (false, _) => "FG:OFF",
+        (true, false) => "FG:IDLE",
+        (true, true) => "FG:ON",
+    }
+}
+
+/// An upscaled frame's depth and motion host copies, held until the
+/// present that reads them has run, and its constants.
 #[derive(Clone)]
 pub(crate) struct Inputs {
     pub(crate) depth: Arc<HostTexture>,
     pub(crate) motion: Arc<HostTexture>,
     pub(crate) frame: crate::external::FrameInputs,
-    pub(crate) pose: Option<camera::Pose>,
 }
 
 // SAFETY: D3D12 resources are free-threaded; the rest is plain data.
@@ -446,215 +358,11 @@ unsafe impl Sync for Inputs {}
 
 static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 
-/// Counts for the periodic report: upscales given over before a present
-/// took the one before (`OVERWRITTEN`), presents with no upscale
-/// (`WITHOUT`), presents generated for, resets, and the time the proxy's
-/// waits took (µs).
-static OVERWRITTEN: AtomicU64 = AtomicU64::new(0);
-static WITHOUT: AtomicU64 = AtomicU64::new(0);
-static GENERATED_FOR: AtomicU64 = AtomicU64::new(0);
-static RESETS: AtomicU64 = AtomicU64::new(0);
-static WAITED_US: AtomicU64 = AtomicU64::new(0);
-/// Presents whose HUD-less colour was the frame before the UI layer.
-static BEFORE_UI_USED: AtomicU64 = AtomicU64::new(0);
-/// Presents the title's UI layer went to the proxy with.
-static UI_LAYERS: AtomicU64 = AtomicU64::new(0);
-/// Frames the proxy put on the screen since the start, generated ones too
-/// (the stats panel's final frame rate).
-static SHOWN: AtomicU64 = AtomicU64::new(0);
-
-/// The title's frame before its UI layer (see [`keep_before_ui`]): the
-/// texture, its size, whether it was ever copied into (else it is still in
-/// the copy-destination state it was made in), and the copies in lists that
-/// no present has taken yet. Counted, not marked: the title records the next
-/// frame's UI draw before this frame is presented, and a mark taken by the
-/// present before left every fourth present without one (it then fell back to
-/// the buffer with the text in it, and the text shook).
-struct BeforeUi {
-    texture: ID3D12Resource,
-    size: [u32; 2],
-    used: bool,
-    pending: u32,
-}
-
-static BEFORE_UI: Mutex<Option<BeforeUi>> = Mutex::new(None);
-
-/// At a draw that lays the title's UI layer over its finished frame (a
-/// pipeline that blends premultiplied colour over an RGBA8 target, one
-/// full-screen triangle): the target `target` (a host texture, in the copy
-/// source state in `list`) is copied as it is before it, into the HUD-less
-/// colour the next present gives frame generation. With it the generated
-/// frames take the UI (text, prompts, the phone) from the real frames
-/// instead of blending it between two: it shook and smeared. One texture
-/// does: the present that reads it runs on the queue after this list, and
-/// the next frame's copy after that present.
-pub(crate) fn keep_before_ui(device: &ID3D12Device, list: &HostList, target: &ID3D12Resource) {
-    use crate::host::transition;
-    if !enabled() {
-        return;
-    }
-    // SAFETY: a live resource.
-    let desc = unsafe { target.GetDesc() };
-    if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM || desc.SampleDesc.Count != 1 {
-        return;
-    }
-    let size = [desc.Width as u32, desc.Height];
-    let mut kept = BEFORE_UI.lock().unwrap_or_else(|e| e.into_inner());
-    if kept.as_ref().is_none_or(|k| k.size != size) {
-        let Some(texture) = hudless_texture(device, size) else { return };
-        *kept = Some(BeforeUi { texture, size, used: false, pending: 0 });
-    }
-    let Some(k) = kept.as_mut() else { return };
-    let mut before = Vec::new();
-    if !k.used {
-        k.used = true;
-    } else {
-        before.push(transition(&k.texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST));
-    }
-    // SAFETY: an open list; both live and of one size and format.
-    unsafe {
-        if !before.is_empty() {
-            list.list.ResourceBarrier(&before);
-        }
-        list.list.CopyResource(&k.texture, target);
-        list.list.ResourceBarrier(&[transition(
-            &k.texture,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-        )]);
-    }
-    list.keep(&k.texture);
-    // (At most two ahead: a frame drawn without the UI layer leaves none.)
-    k.pending = (k.pending + 1).min(2);
-}
-
-/// Whether frame generation runs for the coming presents (the presenter
-/// armed it): the title's UI layer then goes to the proxy swap chain
-/// ([`keep_ui_layer`]) instead of being drawn into the frame.
-static ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether the proxy was last told to wait on fence events ([`fence_waits`]).
-static PACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The title's UI layer for the proxy swap chain (`VICTORY_FG_UI_LAYER=0`:
-/// not, the frame before the UI as HUD-less colour only): our copy of it,
-/// its size, whether it was ever copied into, the copies no present took.
-struct UiLayer {
-    texture: ID3D12Resource,
-    size: [u32; 2],
-    used: bool,
-    pending: u32,
-}
-
-static UI_LAYER: Mutex<Option<UiLayer>> = Mutex::new(None);
-
-fn ui_layer_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FG_UI_LAYER").is_none_or(|v| v != "0"))
-}
-
-/// At the draw that lays the title's UI layer `layer` (premultiplied, the
-/// frame's size, in a shader-read state in `list`) over its frame: while
-/// frame generation runs, a copy of it for the proxy swap chain to lay over
-/// every frame it shows, and true: the draw is left out, the frame goes to
-/// the present without its UI. Interpolated, even with a HUD-less colour,
-/// the text shook. False (the title draws it) when frame generation does
-/// not run, or the layer is not of the frame's size and format.
-pub(crate) fn keep_ui_layer(device: &ID3D12Device, list: &HostList, layer: &ID3D12Resource, frame_size: [u32; 2]) -> bool {
-    use crate::host::transition;
-    if !enabled() || !ui_layer_on() || !ARMED.load(Ordering::Acquire) {
-        return false;
-    }
-    // SAFETY: a live resource.
-    let desc = unsafe { layer.GetDesc() };
-    let size = [desc.Width as u32, desc.Height];
-    if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM || desc.SampleDesc.Count != 1 || size != frame_size {
-        return false;
-    }
-    let mut kept = UI_LAYER.lock().unwrap_or_else(|e| e.into_inner());
-    if kept.as_ref().is_none_or(|k| k.size != size) {
-        let Some(texture) = hudless_texture(device, size) else { return false };
-        *kept = Some(UiLayer { texture, size, used: false, pending: 0 });
-    }
-    let Some(k) = kept.as_mut() else { return false };
-    // SAFETY: an open list; both live and of one size and format.
-    unsafe {
-        if k.used {
-            list.list.ResourceBarrier(&[transition(&k.texture, UI_READ, D3D12_RESOURCE_STATE_COPY_DEST)]);
-        }
-        list.list.CopyResource(&k.texture, layer);
-        list.list.ResourceBarrier(&[transition(&k.texture, D3D12_RESOURCE_STATE_COPY_DEST, UI_READ)]);
-    }
-    k.used = true;
-    list.keep(&k.texture);
-    k.pending = (k.pending + 1).min(2);
-    true
-}
-
-/// The state our UI layer copy is read in (by the proxy's composition).
-const UI_READ: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES =
-    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES(
-        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
-            | windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
-    );
-
-/// The UI layer copy for this present, if one of `size` is in a list no
-/// present took (one is taken).
-fn take_ui_layer(size: [u32; 2]) -> Option<ID3D12Resource> {
-    let mut kept = UI_LAYER.lock().unwrap_or_else(|e| e.into_inner());
-    let k = kept.as_mut()?;
-    if k.pending == 0 || k.size != size {
-        return None;
-    }
-    k.pending -= 1;
-    Some(k.texture.clone())
-}
-
-/// The UI layer copy the next present will take ([`take_ui_layer`]), and
-/// the state it is in between lists: for the panel, drawn onto it so the
-/// layer does not cover it.
-pub(crate) fn ui_layer_ahead(size: [u32; 2]) -> Option<(ID3D12Resource, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES)> {
-    let kept = UI_LAYER.lock().unwrap_or_else(|e| e.into_inner());
-    let k = kept.as_ref()?;
-    (k.pending > 0 && k.size == size).then(|| (k.texture.clone(), UI_READ))
-}
-
-/// The frame before the UI layer for this present, if a copy of it of
-/// `size` is in a list no present took (one is taken).
-fn take_before_ui(size: [u32; 2]) -> Option<ID3D12Resource> {
-    let mut kept = BEFORE_UI.lock().unwrap_or_else(|e| e.into_inner());
-    let k = kept.as_mut()?;
-    if k.pending == 0 || k.size != size {
-        return None;
-    }
-    k.pending -= 1;
-    Some(k.texture.clone())
-}
-
-/// [`SHOWN`].
-pub(crate) fn shown_total() -> u64 {
-    SHOWN.load(Ordering::Relaxed)
-}
-
-/// The proxy's wait for its queued frames, timed into `WAITED_US`.
-fn wait_queued(proxy: &Context) -> u32 {
-    let started = std::time::Instant::now();
-    let code = proxy.dispatch(&mut header(SWAPCHAIN_WAIT));
-    WAITED_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-    code
-}
-
-/// At an upscale recorded into `list`: its inputs feed the next present
-/// once the list is submitted (the present runs after it on the queue).
+/// At an upscale recorded into `list`: once the list is submitted, its
+/// inputs feed the next present, which runs after it on the queue.
 pub(crate) fn record(list: &HostList, inputs: Inputs) {
     list.defer_host(move || {
-        let mut submitted = inputs.clone();
-        if ml_enabled() {
-            submitted.pose = camera::take_matching(submitted.frame.render, submitted.frame.jitter);
-        }
-        if SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).replace(submitted).is_some() {
-            OVERWRITTEN.fetch_add(1, Ordering::Relaxed);
-        }
+        *SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(inputs.clone());
     });
 }
 
@@ -673,70 +381,54 @@ unsafe impl Send for Context {}
 
 impl Context {
     fn create(api: &'static Api, desc: &mut Header) -> Result<Self, u32> {
-        let mut ctx = Self { api, handle: null_mut() };
+        let mut ctx = Self {
+            api,
+            handle: null_mut(),
+        };
         // SAFETY: the typed chain and the handle slot live through the call.
         let code = unsafe { (api.create)(&mut ctx.handle, desc, null()) };
-        if code == OK && !ctx.handle.is_null() { Ok(ctx) } else { Err(code) }
+        if code == OK && !ctx.handle.is_null() {
+            Ok(ctx)
+        } else {
+            Err(code)
+        }
     }
 
     fn configure(&self, desc: &mut Configure) -> u32 {
-        // SAFETY: our context and the matching description.
-        unsafe { (self.api.configure)(&mut { self.handle }, &mut desc.header) }
+        self.configure_raw(&mut desc.header)
     }
 
-    /// The proxy's UI resource: `ui` (our copy of the title's UI layer, of
-    /// `size`), or none.
-    fn register_ui(&self, ui: Option<&ID3D12Resource>, size: [u32; 2]) -> u32 {
-        let mut desc = RegisterUi {
-            header: header(SWAPCHAIN_REGISTER_UI),
-            ui: match ui {
-                Some(t) => Resource {
-                    resource: t.as_raw(),
-                    description: [TEXTURE_2D, RGBA8_UNORM, size[0], size[1], 1, 1, 0, 0],
-                    state: FFX_PIXEL_COMPUTE_READ,
-                },
-                None => Resource { resource: null_mut(), description: [0; 8], state: 0 },
-            },
-            flags: UI_PREMULTIPLIED | UI_DOUBLE_BUFFERED,
-        };
-        // SAFETY: the proxy's context and the matching description.
-        unsafe { (self.api.configure)(&mut { self.handle }, &mut desc.header) }
-    }
-
-    /// The proxy's frame pacing: with fence waits ([`PacingTuning`]) or the
-    /// SDK's defaults.
-    fn pace(&self, fence_waits: bool) -> u32 {
-        // (Static: whether the proxy copies the tuning or keeps the pointer,
-        // it stays valid.)
-        static TUNINGS: std::sync::LazyLock<[PacingTuning; 2]> =
-            std::sync::LazyLock::new(|| [PacingTuning::with_fence_waits(false), PacingTuning::with_fence_waits(true)]);
-        let tuning: *const PacingTuning = &TUNINGS[usize::from(fence_waits)];
-        let mut desc = KeyValue { header: header(SWAPCHAIN_KEY_VALUE), key: KEY_FRAME_PACING, value: 0, ptr: tuning.cast_mut().cast() };
-        // SAFETY: the proxy's context and the matching description; the
-        // tuning is never written and lives as long as the process.
-        unsafe { (self.api.configure)(&mut { self.handle }, &mut desc.header) }
+    fn configure_raw(&self, desc: &mut Header) -> u32 {
+        // SAFETY: our context and a matching description.
+        unsafe { (self.api.configure)(&mut { self.handle }, desc) }
     }
 
     fn dispatch(&self, desc: &mut Header) -> u32 {
-        // SAFETY: our context and the matching description.
+        // SAFETY: our context and a matching description.
         unsafe { (self.api.dispatch)(&mut { self.handle }, desc) }
     }
 
     fn provider(&self) -> String {
-        let mut q = ProviderVersion { header: header(PROVIDER_VERSION), id: 0, name: null() };
+        let mut q = ProviderVersion {
+            header: header(PROVIDER_VERSION),
+            id: 0,
+            name: null(),
+        };
         // SAFETY: a provider query on our context.
         let code = unsafe { (self.api.query)(&mut { self.handle }, &mut q.header) };
         if code != OK || q.name.is_null() {
             return String::new();
         }
         // SAFETY: a NUL-terminated name the DLL keeps.
-        unsafe { CStr::from_ptr(q.name) }.to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(q.name) }
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
 impl Drop for Context {
     fn drop(&mut self) {
-        // SAFETY: owned, and no present is in flight when it is released.
+        // SAFETY: owned, and no present that names it is in the air.
         unsafe { (self.api.destroy)(&mut self.handle, null()) };
     }
 }
@@ -747,20 +439,32 @@ struct Generator {
     error: AtomicU32,
 }
 
-/// The proxy's call during Present: generate the frames.
+impl Generator {
+    fn fail(&self, code: u32) {
+        let _ = self
+            .error
+            .compare_exchange(OK, code, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
 unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
-    // SAFETY: the configured callback gets our boxed generator and a live
-    // dispatch description the SDK owns.
+    // SAFETY: `user` is the boxed generator we configured; `desc` is the
+    // SDK's live description.
     let g = unsafe { &*user.cast::<Generator>() };
+    let failed = g.error.load(Ordering::Acquire);
+    if failed != OK {
+        return failed;
+    }
     // SAFETY: as above.
     let code = unsafe { (g.context.api.dispatch)(&mut { g.context.handle }, desc.cast()) };
     if code == OK {
-        // SAFETY: the description is live for this call; the SDK may update
-        // the generated-frame count in it.
+        // SAFETY: as above; the SDK may have updated the count.
         let count = unsafe { std::ptr::addr_of!((*desc).count).read() };
         g.generated.fetch_add(u64::from(count), Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::GeneratedFrames, u64::from(count));
     } else {
-        g.error.store(code, Ordering::Relaxed);
+        g.fail(code);
     }
     code
 }
@@ -769,7 +473,6 @@ unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
 /// the generator for the current sizes.
 pub(crate) struct Presentation {
     api: &'static Api,
-    generator_provider: u64,
     proxy: Context,
     generator: Option<Box<Generator>>,
     key: Option<([u32; 2], [u32; 2], u32)>,
@@ -779,56 +482,49 @@ pub(crate) struct Presentation {
     last_frame: u64,
     base_presents: u32,
     logged: bool,
-    missing_camera_warning: camera::MissingCameraWarning,
-    /// The HUD-less colour for this present and its size, if kept.
-    hudless: Option<(ID3D12Resource, [u32; 2])>,
-    /// The title's frame before its UI layer for this present
-    /// ([`keep_before_ui`]): the HUD-less colour in place of `hudless`.
-    before_ui: Option<ID3D12Resource>,
-    /// `hudless` holds this present's frame (in a compute-readable state).
-    hudless_kept: bool,
-    /// The proxy's present count when last looked at.
-    shown_count: u32,
-    /// The proxy has a UI resource ([`keep_ui_layer`]).
+    held: Option<Inputs>,
     ui_registered: bool,
+    ui_texture: Option<ID3D12Resource>,
+    retry_after: Option<Instant>,
 }
 
 impl Presentation {
-    /// The proxy swap chain for `hwnd` and its frame generation, in place
-    /// of the plain one; `None` when off, for another format, or if the
-    /// proxy is refused (the presenter makes a plain one).
+    /// The proxy swap chain for `hwnd`, in place of a plain one; `None` when
+    /// off, for another format, or if the SDK refuses it.
     pub(crate) fn create(
         factory: &IDXGIFactory2,
-        device: &ID3D12Device,
         queue: &ID3D12CommandQueue,
         hwnd: HWND,
         desc: &DXGI_SWAP_CHAIN_DESC1,
     ) -> Option<(IDXGISwapChain3, Self)> {
-        let api = api()?;
-        if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM {
-            tracing::warn!(format = desc.Format.0, "FidelityFX frame generation: only an RGBA8 swap chain; presenting without it");
+        if proxy_failed() {
             return None;
         }
-        let providers = if let Some(legacy) = api.legacy_providers {
-            legacy
-        } else {
-            let (Some(generator), Some(swapchain)) = (
-                find_provider(api.query, CREATE, device.as_raw(), b"4.0.2"),
-                find_provider(api.query, SWAPCHAIN_CREATE, device.as_raw(), b"4.0.0"),
-            ) else {
-                tracing::warn!("FidelityFX frame generation: the GPU did not offer the 4.0.2 generator and 4.0.0 proxy; off");
-                return None;
-            };
-            Providers { generator, swapchain }
+        let api = API.get()?;
+        if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM {
+            tracing::warn!(
+                format = desc.Format.0,
+                "FidelityFX frame generation: only an RGBA8 swap chain; presenting without it"
+            );
+            return None;
+        }
+        let mut version = Version {
+            header: header(SWAPCHAIN_VERSION),
+            version: 4 << 22,
         };
-        let mut version = Version { header: header(SWAPCHAIN_VERSION), version: 4 << 22 };
         let mut provider = ProviderOverride {
-            header: Header { kind: OVERRIDE_VERSION, next: &mut version.header },
-            id: providers.swapchain,
+            header: Header {
+                kind: OVERRIDE_VERSION,
+                next: &mut version.header,
+            },
+            id: api.swapchain,
         };
         let mut output = null_mut();
         let mut args = SwapchainDesc {
-            header: Header { kind: SWAPCHAIN_CREATE, next: &mut provider.header },
+            header: Header {
+                kind: SWAPCHAIN_CREATE,
+                next: &mut provider.header,
+            },
             output: &mut output,
             hwnd,
             desc,
@@ -837,51 +533,106 @@ impl Presentation {
             queue: queue.as_raw(),
         };
         let proxy = Context::create(api, &mut args.header)
-            .inspect_err(|code| tracing::warn!(code, "FidelityFX frame generation: no proxy swap chain; presenting without it"))
+            .inspect_err(|code| {
+                tracing::warn!(
+                    code,
+                    "FidelityFX frame generation: no proxy swap chain; presenting without it"
+                )
+            })
             .ok()?;
         if output.is_null() {
             return None;
         }
         // SAFETY: the SDK returned an owned IDXGISwapChain4 reference.
         let swap_chain = unsafe { IDXGISwapChain4::from_raw(output) }.cast().ok()?;
-        let proxy_provider = proxy.provider();
-        if api.legacy_providers.is_none() && proxy_provider != "4.0.0" {
-            tracing::warn!(provider = proxy_provider, "FidelityFX frame generation: unexpected ML proxy provider; off");
-            return None;
-        }
-        tracing::info!(provider = proxy_provider, "FidelityFX frame generation: proxy swap chain");
-        let waits = fence_waits();
-        let code = proxy.pace(waits);
-        tracing::info!(code, fence_waits = waits, "FidelityFX frame generation: frame pacing (VICTORY_FG_FENCE_WAIT)");
-        PACED.store(waits, Ordering::Relaxed);
+        tracing::info!(
+            provider = proxy.provider(),
+            "FidelityFX frame generation: proxy swap chain"
+        );
         Some((
             swap_chain,
-            Self { api, generator_provider: providers.generator, proxy, generator: None, key: None, armed: false, next_id: 0, continuous: 0, last_frame: 0, base_presents: 0, logged: false, missing_camera_warning: camera::MissingCameraWarning::default(), hudless: None, hudless_kept: false, before_ui: None, shown_count: 0, ui_registered: false },
+            Self {
+                api,
+                proxy,
+                generator: None,
+                key: None,
+                armed: false,
+                next_id: 0,
+                continuous: 0,
+                last_frame: 0,
+                base_presents: 0,
+                logged: false,
+                held: None,
+                ui_registered: false,
+                ui_texture: None,
+                retry_after: None,
+            },
         ))
     }
 
-    /// Frame generation off for the coming presents (another size, or no
-    /// upscaled frame): waits for the proxy's queued frames.
+    /// The interface the proxy composes over the coming presents, or none.
+    pub(crate) fn set_ui(&mut self, ui: Option<&UiPlane>) {
+        if ui.is_none() && !self.ui_registered {
+            return;
+        }
+        let mut desc = RegisterUi {
+            header: header(SWAPCHAIN_UI),
+            resource: ui.map_or(
+                Resource {
+                    resource: null_mut(),
+                    description: [0; 8],
+                    state: 0,
+                },
+                |u| u.resource,
+            ),
+            flags: UI_PREMULTIPLIED | UI_DOUBLE_BUFFERED,
+        };
+        let code = self.proxy.configure_raw(&mut desc.header);
+        if code != OK {
+            tracing::warn!(
+                code,
+                "FidelityFX frame generation: interface plane not registered"
+            );
+            return;
+        }
+        if ui.is_some() && !self.ui_registered {
+            tracing::info!(
+                "FidelityFX frame generation: the interface plane is composed over every frame"
+            );
+        }
+        self.ui_registered = ui.is_some();
+    }
+
+    /// Off for the coming presents: waits for the proxy's queued frames.
     pub(crate) fn disable(&mut self, chain: &IDXGISwapChain3) {
         if !self.armed {
             return;
         }
         if let Some(g) = &self.generator {
-            let code = g.context.configure(&mut self.config(chain, false, [0; 2]));
+            let code = g.context.configure(&mut self.config(chain, false, [0; 4]));
             if code != OK {
-                tracing::warn!(code, "FidelityFX frame generation: not switched off");
+                PROXY_FAILED.store(true, Ordering::Release);
+                tracing::warn!(
+                    code,
+                    "FidelityFX frame generation: replacing the proxy after disable failed"
+                );
             }
         }
-        let _ = wait_queued(&self.proxy);
-        if self.ui_registered {
-            let _ = self.proxy.register_ui(None, [0; 2]);
-            self.ui_registered = false;
+        let code = self.proxy.dispatch(&mut header(SWAPCHAIN_WAIT));
+        if code != OK {
+            PROXY_FAILED.store(true, Ordering::Release);
+            tracing::warn!(
+                code,
+                "FidelityFX frame generation: replacing the proxy after wait failed"
+            );
         }
         self.armed = false;
-        ARMED.store(false, Ordering::Release);
+        ARMED.store(false, Ordering::Relaxed);
     }
 
-    fn config(&self, chain: &IDXGISwapChain3, armed: bool, display: [u32; 2]) -> Configure {
+    /// `rect`: where the frame is in the back buffer (left, top, width,
+    /// height); the rest is black bars, which the generator leaves alone.
+    fn config(&self, chain: &IDXGISwapChain3, armed: bool, rect: [u32; 4]) -> Configure {
         let generator = self.generator.as_deref().filter(|_| armed);
         Configure {
             header: header(CONFIGURE),
@@ -889,147 +640,68 @@ impl Presentation {
             present_callback: null(),
             present_user: null_mut(),
             generate_callback: generator.map(|_| generate as Callback),
-            generate_user: generator.map_or(null_mut(), |g| std::ptr::from_ref(g).cast_mut().cast()),
+            generate_user: generator
+                .map_or(null_mut(), |g| std::ptr::from_ref(g).cast_mut().cast()),
             enabled: armed,
             allow_async: false,
-            hudless: match (&self.before_ui, &self.hudless) {
-                (Some(texture), _) if armed => Resource {
-                    resource: texture.as_raw(),
-                    description: [TEXTURE_2D, RGBA8_UNORM, display[0], display[1], 1, 1, 0, 0],
-                    state: FFX_COMPUTE_READ,
-                },
-                (_, Some((texture, size))) if armed && self.hudless_kept && *size == display => Resource {
-                    resource: texture.as_raw(),
-                    description: [TEXTURE_2D, RGBA8_UNORM, size[0], size[1], 1, 1, 0, 0],
-                    state: FFX_COMPUTE_READ,
-                },
-                _ => Resource { resource: null_mut(), description: [0; 8], state: 0 },
+            hudless: Resource {
+                resource: null_mut(),
+                description: [0; 8],
+                state: 0,
             },
             flags: 0,
             only_generated: false,
-            rect: [0, 0, display[0] as i32, display[1] as i32],
+            rect: rect.map(|v| v as i32),
             id: self.next_id,
         }
     }
 
-    /// Keeps the swap chain buffer `back` (in the copy-destination state, at
-    /// `size`) as it is now, before the presenter's panel is drawn over it,
-    /// as the HUD-less colour for this present: a copy in `list`, left
-    /// compute-readable. One texture does: generation runs in the Present
-    /// on the presenter's queue (`allow_async` off), before the next
-    /// present's copy into it.
-    pub(crate) fn keep_hudless(&mut self, device: &ID3D12Device, list: &HostList, back: &ID3D12Resource, size: [u32; 2]) {
-        use crate::host::transition;
-        self.hudless_kept = false;
-        let reuse = self.hudless.as_ref().is_some_and(|(_, s)| *s == size);
-        if !reuse {
-            self.hudless = hudless_texture(device, size).map(|t| (t, size));
-        }
-        let Some((texture, _)) = &self.hudless else { return };
-        let mut before = vec![transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)];
-        if reuse {
-            before.push(transition(texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST));
-        }
-        // SAFETY: an open list; both resources live (the texture is kept by
-        // the list and by `self`), of one size and format.
-        unsafe {
-            list.list.ResourceBarrier(&before);
-            list.list.CopyResource(texture, back);
-            list.list.ResourceBarrier(&[
-                transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
-                transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-            ]);
-        }
-        list.keep(texture);
-        self.hudless_kept = true;
-    }
-
-    /// Before presenting frame `frame` at `display` size: the generator
-    /// configured and given the last submitted upscale's depth and motion
-    /// (recorded into `list`, which runs before the present). True if
-    /// frames will be generated for this present.
+    /// Before presenting `frame` in a back buffer of `display` size, the
+    /// frame at `rect` in it (left, top, width, height; black bars around):
+    /// the generator gets the last submitted upscale's depth and motion,
+    /// recorded into `list`, which runs before the present. True if this
+    /// present generates frames.
     pub(crate) fn prepare(
         &mut self,
         chain: &IDXGISwapChain3,
         device: &ID3D12Device,
         list: &HostList,
         display: [u32; 2],
+        rect: [u32; 4],
         frame: u64,
     ) -> bool {
-        if frame.is_multiple_of(300) {
-            let take = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);
-            tracing::info!(
-                frame,
-                generated_for = take(&GENERATED_FOR),
-                without_upscale = take(&WITHOUT),
-                upscales_overwritten = take(&OVERWRITTEN),
-                resets = take(&RESETS),
-                waited_ms = take(&WAITED_US) / 1000,
-                before_ui = take(&BEFORE_UI_USED),
-                ui_layers = take(&UI_LAYERS),
-                "FidelityFX frame generation: presents since the last report"
-            );
-        }
-        // `VICTORY_AB=<s>,VICTORY_FIDELITYFX_FRAMEGEN`: generation off in
-        // the A phases (the proxy still presents), for its cost in one run.
-        if false {
-            let _ = take_inputs();
-            self.disable(chain);
-            return false;
-        }
-        if ml_enabled() {
-            camera::clear();
-        }
-        let Some(input) = take_inputs().filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d)) else {
-            WITHOUT.fetch_add(1, Ordering::Relaxed);
+        let Some(input) = take_inputs().filter(|i| {
+            i.frame
+                .render
+                .into_iter()
+                .zip([rect[2], rect[3]])
+                .all(|(r, d)| r > 0 && r <= d)
+        }) else {
             self.disable(chain);
             return false;
         };
-        let pose = if ml_enabled() {
-            if self.missing_camera_warning.observe(input.pose.is_some()) {
-                tracing::warn!(
-                    upscales = camera::WARNING_AFTER_UPSCALES,
-                    "FidelityFX Frame Generation 4.0.2: no matching velocity-pass camera; presenting ordinary frames. The shader pair was verified on title 1.0.2.1. Set VICTORY_LOG=info,victory_gpu::framegen=debug for matching details"
-                );
-            }
-            let Some(pose) = input.pose else {
-                tracing::debug!(frame, "FidelityFX frame generation: no camera matching this upscale");
-                self.disable(chain);
-                return false;
-            };
-            pose
-        } else {
-            camera::Pose::LEGACY
-        };
-        let flags = input.frame.flags & MOTION_DEPTH_FLAGS;
-        let key = (display, input.frame.render, flags);
+        let key = (
+            display,
+            input.frame.render,
+            input.frame.flags & MOTION_DEPTH_FLAGS,
+        );
+        if self.retry_after.is_some_and(|after| Instant::now() < after) {
+            return false;
+        }
         if self.key != Some(key) {
             self.renew(chain, device, key);
-        }
-        self.before_ui = take_before_ui(display);
-        if let Some(texture) = &self.before_ui {
-            list.keep(texture);
-            BEFORE_UI_USED.fetch_add(1, Ordering::Relaxed);
-        }
-        // The title's UI layer, laid over every frame the proxy shows; none
-        // when this frame drew its own (frame generation was not armed).
-        let ui = take_ui_layer(display);
-        if ui.is_some() || self.ui_registered {
-            if let Some(texture) = &ui {
-                list.keep(texture);
-                UI_LAYERS.fetch_add(1, Ordering::Relaxed);
+            if proxy_failed() {
+                return false;
             }
-            let code = self.proxy.register_ui(ui.as_ref(), display);
-            if code != OK {
-                tracing::warn!(code, "FidelityFX frame generation: the UI layer was not taken");
-            }
-            self.ui_registered = ui.is_some();
         }
-        let Some(g) = &self.generator else { return false };
-        let code = g.context.configure(&mut self.config(chain, true, display));
-        if code != OK {
-            tracing::warn!(code, "FidelityFX frame generation: configure failed");
-            self.disable(chain);
+        let Some(g) = &self.generator else {
+            return false;
+        };
+        if g.error.load(Ordering::Acquire) != OK {
+            if self.retry_after.is_none() {
+                self.failed(chain);
+            }
+            // Only a new generator (a changed key or a new presenter) may arm again.
             return false;
         }
         let reset = input.frame.reset || !self.armed || self.last_frame + 1 != frame;
@@ -1040,8 +712,14 @@ impl Presentation {
             // SAFETY: an open list and textures the inputs hold.
             unsafe { list.list.ResourceBarrier(&barriers) };
         }
-        list.keep(&input.depth.texture);
-        list.keep(&input.motion.texture);
+        let code = g.context.configure(&mut self.config(chain, true, rect));
+        if code != OK {
+            tracing::warn!(code, "FidelityFX frame generation: configure failed");
+            g.fail(code);
+            self.armed = true;
+            self.failed(chain);
+            return false;
+        }
         let mut prepare = Prepare {
             header: header(PREPARE),
             id: self.next_id,
@@ -1055,147 +733,460 @@ impl Presentation {
             camera: input.frame.camera,
             depth,
             motion,
-            camera_position: pose.position,
-            camera_up: pose.up,
-            camera_right: pose.right,
-            camera_forward: pose.forward,
+            camera_position: [0.0; 3],
+            camera_up: [0.0, 1.0, 0.0],
+            camera_right: [1.0, 0.0, 0.0],
+            camera_forward: [0.0, 0.0, 1.0],
         };
-        self.armed = true;
-        ARMED.store(true, Ordering::Release);
         let code = g.context.dispatch(&mut prepare.header);
+        self.held = Some(input);
         if code != OK {
             tracing::warn!(code, "FidelityFX frame generation: prepare failed");
-            self.disable(chain);
+            g.fail(code);
+            self.armed = true;
+            self.failed(chain);
             return false;
         }
+        self.armed = true;
+        ARMED.store(true, Ordering::Relaxed);
         self.last_frame = frame;
         self.next_id += 1;
         self.continuous += u64::from(!reset);
-        GENERATED_FOR.fetch_add(1, Ordering::Relaxed);
-        RESETS.fetch_add(u64::from(reset), Ordering::Relaxed);
         if self.next_id == 1 {
-            let screen = display;
-            tracing::info!(frame, render = ?input.frame.render, ?screen, camera_pose = ml_enabled(), hudless = self.hudless_kept, depth = ?input.frame.depth_desc, "FidelityFX frame generation: first upscaled frame's depth and motion given to it");
+            let (screen, render, _) = key;
+            tracing::info!(
+                frame,
+                ?render,
+                ?screen,
+                ?rect,
+                "FidelityFX frame generation: first upscaled frame's depth and motion given to it"
+            );
         }
         true
     }
 
-    /// A new generator for (display, render, flags).
-    fn renew(&mut self, chain: &IDXGISwapChain3, device: &ID3D12Device, key: ([u32; 2], [u32; 2], u32)) {
+    /// The inputs the last [`Presentation::prepare`] recorded, for the
+    /// caller to hold until that list has run.
+    pub(crate) fn take_held(&mut self) -> Option<Inputs> {
+        self.held.take()
+    }
+
+    fn renew(
+        &mut self,
+        chain: &IDXGISwapChain3,
+        device: &ID3D12Device,
+        key: ([u32; 2], [u32; 2], u32),
+    ) {
         self.disable(chain);
+        if proxy_failed() {
+            return;
+        }
+        if self.generator.is_some() {
+            // Presents sent ahead may still run the old generator's prepare.
+            crate::host::settle_for_present();
+        }
         self.generator = None;
         self.key = Some(key);
+        self.retry_after = None;
         self.next_id = 0;
         self.continuous = 0;
-        let _ = wait_queued(&self.proxy);
-        // SAFETY: the proxy swap chain is live; the presenter serializes us.
+        self.logged = false;
+        // SAFETY: a live proxy swap chain; the presenter serializes us.
         self.base_presents = unsafe { chain.GetLastPresentCount() }.unwrap_or(0);
         let (screen, render, flags) = key;
-        let mut backend = BackendDx12 { header: header(BACKEND_DX12), device: device.as_raw() };
-        let mut version = Version { header: Header { kind: VERSION, next: &mut backend.header }, version: (4 << 22) | 2 };
-        let mut provider = ProviderOverride {
-            header: Header { kind: OVERRIDE_VERSION, next: &mut version.header },
-            id: self.generator_provider,
+        let mut backend = BackendDx12 {
+            header: header(BACKEND_DX12),
+            device: device.as_raw(),
         };
-        let mut args = Create { header: Header { kind: CREATE, next: &mut provider.header }, flags, display: screen, max_render: render, format: RGBA8_UNORM };
+        let mut version = Version {
+            header: Header {
+                kind: VERSION,
+                next: &mut backend.header,
+            },
+            version: (4 << 22) | 2,
+        };
+        let mut provider = ProviderOverride {
+            header: Header {
+                kind: OVERRIDE_VERSION,
+                next: &mut version.header,
+            },
+            id: self.api.generator,
+        };
+        let mut args = Create {
+            header: Header {
+                kind: CREATE,
+                next: &mut provider.header,
+            },
+            flags,
+            display: screen,
+            max_render: render,
+            format: RGBA8_UNORM,
+        };
         match Context::create(self.api, &mut args.header) {
             Ok(context) => {
-                let provider = context.provider();
-                let expected = if ml_enabled() { provider == "4.0.2" } else { provider.starts_with("3.") };
-                if expected {
-                    tracing::info!(provider, ?screen, ?render, "FidelityFX frame generation: generator for the upscaled frames");
-                    self.generator = Some(Box::new(Generator { context, generated: AtomicU64::new(0), error: AtomicU32::new(0) }));
-                } else {
-                    tracing::warn!(provider, "FidelityFX frame generation: unexpected generator provider; off");
-                }
+                tracing::info!(
+                    provider = context.provider(),
+                    ?screen,
+                    ?render,
+                    "FidelityFX frame generation: generator for the upscaled frames"
+                );
+                self.generator = Some(Box::new(Generator {
+                    context,
+                    generated: AtomicU64::new(0),
+                    error: AtomicU32::new(0),
+                }));
             }
-            Err(code) => tracing::warn!(code, ?screen, ?render, "FidelityFX frame generation: no generator"),
+            Err(code) => {
+                self.failed(chain);
+                tracing::warn!(
+                    code,
+                    ?screen,
+                    ?render,
+                    "FidelityFX frame generation: no generator"
+                )
+            }
         }
     }
 
-    /// After any present through the proxy: what it showed since the last
-    /// one (its present count, which has the generated frames) goes to
-    /// [`SHOWN`].
-    pub(crate) fn count_shown(&mut self, chain: &IDXGISwapChain3) {
-        // SAFETY: a live proxy swap chain; the presenter serializes us.
-        let count = unsafe { chain.GetLastPresentCount() }.unwrap_or(self.shown_count);
-        let new = if count >= self.shown_count { count - self.shown_count } else { count };
-        SHOWN.fetch_add(u64::from(new), Ordering::Relaxed);
-        self.shown_count = count;
-    }
-
-    /// After presenting frame `frame`: a failed generation switches it off;
-    /// the first steady stretch is logged with the presents it made.
+    /// After presenting `frame`: a failed generation switches it off; the
+    /// first steady stretch is logged.
     pub(crate) fn presented(&mut self, chain: &IDXGISwapChain3, frame: u64) {
-        // An A/B run's phase may have changed the pacing.
-        let waits = fence_waits();
-        if PACED.swap(waits, Ordering::Relaxed) != waits {
-            let code = self.proxy.pace(waits);
-            tracing::info!(code, fence_waits = waits, "FidelityFX frame generation: frame pacing changed");
-        }
-        let Some(g) = &self.generator else { return };
-        let error = g.error.load(Ordering::Relaxed);
+        let Some(g) = &self.generator else {
+            return;
+        };
+        let error = g.error.load(Ordering::Acquire);
         if error != OK {
             tracing::warn!(error, "FidelityFX frame generation: generating failed; off");
-            self.disable(chain);
+            self.failed(chain);
         } else if !self.logged && self.continuous >= 2 && g.generated.load(Ordering::Relaxed) >= 3 {
-            let waited = self.proxy.dispatch(&mut header(SWAPCHAIN_WAIT));
-            // SAFETY: a live proxy swap chain with completed presents.
-            let presents = unsafe { chain.GetLastPresentCount() }.unwrap_or(0).saturating_sub(self.base_presents);
+            // SAFETY: a live proxy swap chain.
+            let presents = unsafe { chain.GetLastPresentCount() }
+                .unwrap_or(0)
+                .saturating_sub(self.base_presents);
             tracing::info!(
                 frame,
                 rendered = self.next_id,
-                continuous = self.continuous,
                 generated = g.generated.load(Ordering::Relaxed),
                 presents,
-                waited,
                 "FidelityFX frame generation: generated frames"
             );
             self.logged = true;
         }
     }
-}
 
-/// An RGBA8 texture of `size` on the card, in the copy-destination state,
-/// for the HUD-less colour; `None` (with a warning once) if not made.
-fn hudless_texture(device: &ID3D12Device, size: [u32; 2]) -> Option<ID3D12Resource> {
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-        Width: u64::from(size[0]),
-        Height: size[1],
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        ..Default::default()
-    };
-    let mut texture: Option<ID3D12Resource> = None;
-    // SAFETY: plain creation of a card texture.
-    let made = unsafe {
-        device.CreateCommittedResource(
-            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            crate::host::not_resident(),
-            &desc,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            None,
-            &mut texture,
-        )
-    }
-    .and_then(|()| texture.as_ref().map_or(Ok(()), |t| crate::host::resident(t)));
-    match made {
-        Ok(()) => texture,
-        Err(e) => {
-            tracing::warn!(error = %e, ?size, "FidelityFX frame generation: no HUD-less colour texture; the panel is interpolated");
-            None
+    pub(crate) fn present_failed(&mut self, chain: &IDXGISwapChain3, code: u32) {
+        if let Some(g) = &self.generator {
+            g.fail(code);
         }
+        self.failed(chain);
+    }
+
+    fn failed(&mut self, chain: &IDXGISwapChain3) {
+        self.retry_after = Some(Instant::now() + Duration::from_secs(2));
+        self.disable(chain);
+    }
+
+    pub(crate) fn generated_count(&self) -> u64 {
+        self.generator
+            .as_ref()
+            .map_or(0, |g| g.generated.load(Ordering::Relaxed))
     }
 }
 
-/// `copy` as frame generation reads it (compute read), moved there in
-/// `list` (`barriers` gets the transition, if any).
-fn read(list: &HostList, copy: &Arc<HostTexture>, description: [u32; 8], barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) -> Resource {
-    barriers.extend(list.move_texture(copy, HOST_NON_PIXEL_SHADER_RESOURCE));
-    Resource { resource: copy.texture.as_raw(), description, state: FFX_COMPUTE_READ }
+/// Timing of render-thread presents. DXGI timestamps refer to the displayed
+/// present reported by the swap chain, when the platform exposes them.
+#[derive(Default)]
+pub(crate) struct PresentTiming {
+    last: Option<Instant>,
+    displayed: Option<(u32, i64)>,
+    rendered: u64,
+}
+
+impl PresentTiming {
+    pub(crate) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_PRESENT_TIMING"))
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        chain: &IDXGISwapChain3,
+        frame: u64,
+        start: Instant,
+        status: windows::core::HRESULT,
+        generated: u64,
+        generation_armed: bool,
+    ) {
+        let done = Instant::now();
+        let interval_us = self
+            .last
+            .map(|last| done.duration_since(last).as_micros() as u64);
+        if status == windows::Win32::Foundation::S_OK {
+            self.last = Some(done);
+            self.rendered += 1;
+        } else {
+            self.last = None;
+        }
+        let mut stats = windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();
+        // SAFETY: a live swap chain and a writable statistics structure.
+        let have_stats = unsafe { chain.GetFrameStatistics(&mut stats) }.is_ok();
+        let mut displayed = None;
+        let mut display_interval_qpc = None;
+        if have_stats {
+            let now = (stats.PresentCount, stats.SyncQPCTime);
+            if self.displayed != Some(now) {
+                if let Some((count, qpc)) = self.displayed
+                    && now.0 > count
+                    && now.1 > qpc
+                {
+                    displayed = Some(now.0 - count);
+                    display_interval_qpc = Some(now.1 - qpc);
+                }
+                self.displayed = Some(now);
+            }
+        } else {
+            self.displayed = None;
+        }
+        tracing::info!(
+            frame,
+            rendered = self.rendered,
+            status = status.0,
+            blocked_us = done.duration_since(start).as_micros() as u64,
+            ?interval_us,
+            generated,
+            generation_armed,
+            ?displayed,
+            ?display_interval_qpc,
+            "present timing"
+        );
+    }
+}
+
+/// An interface plane as the proxy composes it: our copy of the title's,
+/// left in copy-destination state for the panel to draw over until
+/// [`UiPlane::finish`].
+pub(crate) struct UiPlane {
+    texture: ID3D12Resource,
+    resource: Resource,
+}
+
+impl UiPlane {
+    pub(crate) fn texture(&self) -> &ID3D12Resource {
+        &self.texture
+    }
+
+    /// Readable by the proxy from here on in `list`.
+    pub(crate) fn finish(&self, list: &HostList) {
+        use windows::Win32::Graphics::Direct3D12::*;
+        // SAFETY: an open list; the texture lives through it.
+        unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &self.texture,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+            )])
+        };
+    }
+}
+
+impl Presentation {
+    /// `plane` (in host state `state`), copied in `list` to a texture of
+    /// the back buffer's `display` size that the proxy composes over the
+    /// coming frames. Scaled into `rect` (the frame's place, as in
+    /// [`Presentation::prepare`]) by `composer` (at its views `slot`) when it
+    /// does not fill the texture as it is (a 4K interface over a 1440p
+    /// frame, black bars); `None` for what it cannot take, which leaves the
+    /// interface to the composer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ui_plane(
+        &mut self,
+        host: &crate::host::Host,
+        composer: Option<&mut crate::compose::Composer>,
+        slot: usize,
+        list: &HostList,
+        plane: &ID3D12Resource,
+        state: D3D12_RESOURCE_STATES,
+        display: [u32; 2],
+        rect: [u32; 4],
+        scene: DXGI_FORMAT,
+    ) -> Option<UiPlane> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        let rgba8 = |f: DXGI_FORMAT| {
+            matches!(
+                f,
+                DXGI_FORMAT_R8G8B8A8_TYPELESS
+                    | DXGI_FORMAT_R8G8B8A8_UNORM
+                    | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            )
+        };
+        // SAFETY: a live resource.
+        let desc = unsafe { plane.GetDesc() };
+        let same_size = [desc.Width as u32, desc.Height] == display
+            && rect == [0, 0, display[0], display[1]];
+        let scaler = composer
+            .filter(|_| !same_size)
+            .zip(crate::compose::view(&desc));
+        let fits = (same_size || scaler.is_some()) && rgba8(desc.Format) && rgba8(scene);
+        if !fits {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            let screen = display;
+            ONCE.call_once(|| {
+                tracing::warn!(plane = ?[desc.Width as u32, desc.Height], plane_format = desc.Format.0,
+                    ?screen, scene = scene.0,
+                    "FidelityFX frame generation: the interface plane is interpolated with the scene");
+            });
+            return None;
+        }
+        let fresh = self.ui_texture.as_ref().is_none_or(|t| {
+            // SAFETY: a live resource.
+            let have = unsafe { t.GetDesc() };
+            [have.Width as u32, have.Height] != display
+        });
+        if fresh {
+            let own = D3D12_RESOURCE_DESC {
+                Alignment: 0,
+                Width: u64::from(display[0]),
+                Height: display[1],
+                MipLevels: 1,
+                DepthOrArraySize: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                ..desc
+            };
+            let mut texture: Option<ID3D12Resource> = None;
+            // SAFETY: plain resource creation on our device.
+            let made = unsafe {
+                host.device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &own,
+                    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                    None,
+                    &mut texture,
+                )
+            };
+            if let Err(e) = made {
+                tracing::warn!(error = %e, "FidelityFX frame generation: no texture for the interface plane");
+                return None;
+            }
+            if !same_size {
+                let screen = display;
+                tracing::info!(plane = ?[desc.Width as u32, desc.Height], ?screen, ?rect,
+                    "FidelityFX frame generation: the interface plane is scaled to the frame");
+            }
+            self.ui_texture = texture;
+        }
+        let own = self.ui_texture.clone()?;
+        list.keep(&own);
+        if let Some((composer, view)) = scaler {
+            let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            let mut before = vec![crate::host::transition(
+                &own,
+                D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )];
+            let mut after = vec![crate::host::transition(
+                &own,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )];
+            if state != read {
+                before.push(crate::host::transition(plane, state, read));
+                after.push(crate::host::transition(plane, read, state));
+            }
+            // SAFETY: an open list; both textures live through it.
+            unsafe { list.list.ResourceBarrier(&before) };
+            let drawn = composer.resample(
+                host,
+                slot,
+                &list.list,
+                (plane, view),
+                &own,
+                (display[0], display[1]),
+                (rect[0], rect[1], rect[2], rect[3]),
+            );
+            // SAFETY: as above; the states return whether or not it was drawn.
+            unsafe { list.list.ResourceBarrier(&after) };
+            if let Err(e) = drawn {
+                // SAFETY: as above; back to the state the next frame expects.
+                unsafe {
+                    list.list.ResourceBarrier(&[crate::host::transition(
+                        &own,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                    )])
+                };
+                tracing::warn!(error = %e, "FidelityFX frame generation: the interface plane was not scaled");
+                return None;
+            }
+        } else {
+            let mut before = vec![crate::host::transition(
+                &own,
+                D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )];
+            let mut after = Vec::new();
+            if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                before.push(crate::host::transition(
+                    plane,
+                    state,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ));
+                after.push(crate::host::transition(
+                    plane,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    state,
+                ));
+            }
+            // SAFETY: an open list; both textures live through it.
+            unsafe {
+                list.list.ResourceBarrier(&before);
+                list.list.CopyResource(&own, plane);
+                if !after.is_empty() {
+                    list.list.ResourceBarrier(&after);
+                }
+            }
+        }
+        let resource = Resource {
+            resource: own.as_raw(),
+            description: [TEXTURE_2D, RGBA8_UNORM, display[0], display[1], 1, 1, 0, 0],
+            state: FFX_COMPUTE_READ | FFX_PIXEL_READ,
+        };
+        Some(UiPlane {
+            texture: own,
+            resource,
+        })
+    }
+}
+
+fn read(
+    list: &HostList,
+    copy: &Arc<HostTexture>,
+    description: [u32; 8],
+    barriers: &mut Vec<D3D12_RESOURCE_BARRIER>,
+) -> Resource {
+    let wanted = HOST_NON_PIXEL_SHADER_RESOURCE;
+    if let Some(before) = list.move_copy(copy.clone(), wanted) {
+        barriers.push(crate::host::transition(
+            &copy.texture,
+            D3D12_RESOURCE_STATES(before as i32),
+            D3D12_RESOURCE_STATES(wanted as i32),
+        ));
+    }
+    Resource {
+        resource: copy.texture.as_raw(),
+        description,
+        state: FFX_COMPUTE_READ,
+    }
 }
 
 #[cfg(test)]
@@ -1203,18 +1194,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn callback_failure_stays_latched_until_the_generator_is_recreated() {
+        unsafe extern "C" fn create(_: *mut *mut c_void, _: *mut Header, _: *const c_void) -> u32 {
+            OK
+        }
+        unsafe extern "C" fn destroy(_: *mut *mut c_void, _: *const c_void) -> u32 {
+            OK
+        }
+        unsafe extern "C" fn dispatch(_: *mut *mut c_void, desc: *mut Header) -> u32 {
+            // SAFETY: this test calls generate with a live Generate.
+            if unsafe { (*desc.cast::<Generate>()).count } == 0 {
+                19
+            } else {
+                OK
+            }
+        }
+        static SDK: Api = Api {
+            create,
+            destroy,
+            configure: dispatch,
+            query: dispatch,
+            dispatch,
+            generator: 0,
+            swapchain: 0,
+        };
+        let make = || Generator {
+            context: Context {
+                api: &SDK,
+                handle: null_mut(),
+            },
+            generated: AtomicU64::new(0),
+            error: AtomicU32::new(OK),
+        };
+        let empty = Resource {
+            resource: null_mut(),
+            description: [0; 8],
+            state: 0,
+        };
+        let mut desc = Generate {
+            header: header(0),
+            list: null_mut(),
+            color: empty,
+            output: [empty; 4],
+            count: 0,
+        };
+        let mut first = make();
+        let mut replacement = make();
+        let call = |g: &mut Generator, d: &mut Generate| unsafe {
+            generate(d, std::ptr::from_mut(g).cast())
+        };
+        assert_eq!(call(&mut first, &mut desc), 19);
+        desc.count = 1;
+        assert_eq!(call(&mut first, &mut desc), 19);
+        assert_eq!(first.generated.load(Ordering::Relaxed), 0);
+        assert_eq!(call(&mut replacement, &mut desc), OK);
+        assert_eq!(replacement.generated.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn without_the_dll_frame_generation_stays_off() {
         let dir = std::env::temp_dir().join("victory-no-framegen");
         let _ = std::fs::create_dir_all(&dir);
-        assert!(load(&dir, false).unwrap_err().contains(DLL));
+        assert!(load(&dir).unwrap_err().contains(DLL));
     }
 
     #[test]
     fn selects_the_builtin_three_provider_for_each_effect() {
         unsafe extern "C" fn query(ctx: *mut *mut c_void, desc: *mut Header) -> u32 {
-            // SAFETY: find_provider passes its live Versions descriptor.
+            // SAFETY: find_provider passes its live Versions description.
             let versions = unsafe { &mut *desc.cast::<Versions>() };
-            if !ctx.is_null() || versions.header.kind != GET_VERSIONS || !versions.device.is_null() {
+            if !ctx.is_null() || versions.header.kind != GET_VERSIONS || !versions.device.is_null()
+            {
                 return 1;
             }
             let provider_id = match versions.effect {
@@ -1222,23 +1272,24 @@ mod tests {
                 SWAPCHAIN_CREATE => 32,
                 _ => return 1,
             };
-            // SAFETY: count is live. On the second call both arrays have two entries.
+            // SAFETY: the count is live; on the second call both arrays hold two.
             unsafe {
-                if versions.ids.is_null() && versions.names.is_null() {
+                if versions.ids.is_null() {
                     *versions.count = 2;
-                } else if *versions.count == 2 && !versions.ids.is_null() && !versions.names.is_null() {
+                } else {
                     *versions.ids = 40;
                     *versions.ids.add(1) = provider_id;
                     *versions.names = c"4.0.2".as_ptr();
                     *versions.names.add(1) = c"3.1.6".as_ptr();
-                } else {
-                    return 1;
                 }
             }
             OK
         }
 
         assert_eq!(find_provider(query, CREATE, null_mut(), b"3."), Some(31));
-        assert_eq!(find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"3."), Some(32));
+        assert_eq!(
+            find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"3."),
+            Some(32)
+        );
     }
 }

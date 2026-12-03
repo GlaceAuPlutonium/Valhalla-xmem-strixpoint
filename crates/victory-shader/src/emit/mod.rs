@@ -93,6 +93,7 @@ mod int64_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
 mod lower;
+mod node_probe;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -100,6 +101,8 @@ mod permlane_tests;
 mod probe_tests;
 #[cfg(all(test, windows))]
 mod raw_load_tests;
+#[cfg(all(test, windows))]
+mod rayquery_tests;
 pub mod loop_probe;
 pub mod ray_probe;
 mod rect;
@@ -127,7 +130,12 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use lower::{
-    DEAD_MARK, DEAD_MARKS, host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave,
+    DEAD_MARK, DEAD_MARKS, host_bvh, host_settings, quad_guard_on, set_host_bvh,
+    set_host_max_wave, set_host_rdna, set_thread_max_wave,
+};
+pub use node_probe::{
+    NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_CASES, NODE_PROBE_RESULT, node_probe,
+    node_probe_matches, node_probe_writer,
 };
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
@@ -135,7 +143,9 @@ pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, RECORD_PLACES, RECORD_SLOTS, RECORD_TAG,
     RECORD_TWINS, RECORDS_CHUNKS, RECORDS_ENTRIES, RECORDS_REVISION, RECORDS_SHAPES, RECORDS_SPACE,
     ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES,
-    SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_RECORDS,
+    SLOT_TLAS_BASE, SLOT_TLAS_MAX,
+    SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
+    USER_MEMORY_CARD, USER_RECORDS,
     USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     USER_VIEW_HEAP_START, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_RAW_HALF, VIEW_SIGNED,
     VIEW_STRIDE_BITS, raw_views, record_places, record_twins, records, set_raw_views,
@@ -163,6 +173,87 @@ pub fn loop_limit() -> u32 {
             lower::LOOP_LIMIT
         }
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt`], for its thread only.
+    pub(crate) static TEST_HW_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_HW_RT=1` (off by default): the console's traversal loops of the
+/// title's ray-tracing compute programs (`image_bvh64_intersect_ray`,
+/// `image_bvh_intersect_ray` pairs) are lifted to DXR 1.1 `RayQuery` where
+/// every value they leave behind is accounted for (`rayquery.rs`); a loop
+/// that is not keeps the software traversal (`intersect.rs`).
+///
+/// Here only the translator side exists (step 2 of the hardware-RT port,
+/// from dyshay's VIctory-NVIDIA PR #3706): it is for the offline count of
+/// what lifts (`victory translate`, [`take_ray_queries`]). The host does not
+/// build or bind the structures yet, so `victory run` refuses the switch.
+/// Part of the translation: the shader cache keys on it ([`host_settings`]).
+pub fn hw_rt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_lift`], for its thread only.
+    pub(crate) static TEST_HW_RT_LIFT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_HW_RT_LIFT=0` (diagnostic): with [`hw_rt`], loops are found and
+/// counted but none is lifted. Part of the translation when set to 0.
+pub fn hw_rt_lift() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_LIFT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::envs::var_os("VICTORY_HW_RT_LIFT").is_some_and(|v| v == "0"))
+}
+
+/// What became of a compute program's ray queries with [`hw_rt`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RayQueries {
+    /// Root `RaytracingAccelerationStructure` SRVs of the lifted queries:
+    /// `(tlas_root_slot, table_root_slot, table_dword)`, `tlas_root_slot` in
+    /// `SLOT_TLAS_BASE..=SLOT_TLAS_MAX` (also in `root_srvs`).
+    pub tlas_srvs: Vec<(u8, u8, u32)>,
+    /// Traversal loops found: per-lane (`image_bvh64_intersect_ray`), and
+    /// wave-shared pairs (`image_bvh_intersect_ray`).
+    pub found: [u16; 2],
+    /// Of those, lifted to `RayQuery` (the others keep the software walk).
+    pub lifted: [u16; 2],
+    /// Why the first loop not lifted was not (short).
+    pub why: Option<String>,
+}
+
+impl RayQueries {
+    /// Traversal loops found.
+    pub fn found(&self) -> u32 {
+        u32::from(self.found[0]) + u32::from(self.found[1])
+    }
+
+    /// Of those, lifted.
+    pub fn lifted(&self) -> u32 {
+        u32::from(self.lifted[0]) + u32::from(self.lifted[1])
+    }
+}
+
+thread_local! {
+    static LAST_RAY_QUERIES: std::cell::RefCell<RayQueries> = std::cell::RefCell::default();
+}
+
+/// The ray queries of the compute program this thread emitted last
+/// ([`hw_rt`]; empty without it or without traversal loops), taken.
+pub fn take_ray_queries() -> RayQueries {
+    LAST_RAY_QUERIES.with(|r| std::mem::take(&mut *r.borrow_mut()))
 }
 
 /// Whether buffer atomics of the ray-tracing structure builder stand between
@@ -539,6 +630,30 @@ pub(crate) fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    if native.stage == HwStage::Cs {
+        let splits = lower::lane_op_splits(p, st).unwrap_or_default();
+        if !splits.is_empty() {
+            let why = crate::envs::var_os("VICTORY_WAVE_WHY").is_some();
+            let halves = native.wave64 && lower::host_max_wave() == 32;
+            match widen(c, native, p, &splits, why) {
+                Ok((shader, wave)) if !(halves && wave == Some(64)) => {
+                    if why {
+                        eprintln!("LANE-OPS {} branches taken wave-wide", splits.len());
+                    }
+                    return Ok(shader);
+                }
+                other => eprintln!(
+                    "victory-shader: lane writes/reads by number kept per lane ({} branches, blocks {splits:?}): {}; lanes the branches leave out lose those writes",
+                    splits.len(),
+                    match &other {
+                        Ok((_, w)) => format!("needs wave {w:?}"),
+                        Err(e) => e.to_string(),
+                    }
+                ),
+            }
+            lower::take_needs();
+        }
+    }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
@@ -693,7 +808,7 @@ pub(crate) fn emit(
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs && what == lower::LANE_MASK =>
         {
-            let again = widen(c, native, p, crate::envs::var_os("VICTORY_WAVE_WHY").is_some());
+            let again = widen(c, native, p, &[], crate::envs::var_os("VICTORY_WAVE_WHY").is_some());
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -729,6 +844,7 @@ fn widen(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
+    seed: &[usize],
     why: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
@@ -747,9 +863,20 @@ fn widen(
         }
         _ => return Err(NOT),
     }
-    let mut wide = std::collections::HashSet::new();
+    let mut wide: std::collections::HashSet<usize> = seed.iter().copied().collect();
     loop {
         let st = structure::structure_wide(p, &wide)?;
+        if !seed.is_empty() {
+            let more: Vec<usize> = lower::lane_op_splits(p, &st)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|b| !wide.contains(b))
+                .collect();
+            if !more.is_empty() {
+                wide.extend(more);
+                continue;
+            }
+        }
         let io = io::raise(p, native)?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
@@ -919,6 +1046,12 @@ fn emit_program(
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: l.half_views,
     };
+    LAST_RAY_QUERIES.with(|r| {
+        *r.borrow_mut() = RayQueries {
+            tlas_srvs: l.tlas_srvs,
+            ..l.ray_queries
+        }
+    });
     Ok((shader, wave_size))
 }
 
@@ -1232,7 +1365,11 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("127")), all);
+        assert_eq!(parse_shader_opt(Some("127")), 127);
+        assert_eq!(
+            parse_shader_opt(Some("191")),
+            usual | super::bitcode::opt::DOM_LOADS
+        );
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
@@ -1847,21 +1984,37 @@ mod tests {
             super::validator::Validator::default_path().as_deref(),
         ) {
             v.validate(&mut vs.dxil.clone()).unwrap();
-        }
-        host.pipeline(&vs, &ps).unwrap();
-        // The runtime checks the container hash: no hash or a wrong one is
-        // refused. (Recent runtimes also take sixteen 0x01 bytes, a bypass
-        // value; ours works with older ones too.)
-        let mut wrong = ps.dxil[4..20].to_vec();
-        wrong[0] ^= 1;
-        for digest in [&[0u8; 16][..], &wrong] {
-            let mut other = ps.clone();
-            other.dxil[4..20].copy_from_slice(digest);
-            assert!(
-                host.pipeline(&vs, &other).is_err(),
-                "digest {digest:02x?} accepted"
+            // The validator writes the container hash: ours must already
+            // be it (whatever the runtime below checks).
+            let mut checked = ps.dxil.clone();
+            v.validate(&mut checked).unwrap();
+            assert_eq!(
+                checked[4..20],
+                ps.dxil[4..20],
+                "our hash differs from the validator's"
             );
         }
+        host.pipeline(&vs, &ps).unwrap();
+        // A runtime that checks the container hash refuses no hash or a
+        // wrong one (Wine's builtin vkd3d, Microsoft's). vkd3d-proton does
+        // not check it: probed with the all-zero digest, and where that is
+        // taken the refusal checks say nothing. (Recent runtimes also take
+        // sixteen 0x01 bytes, a bypass value; ours works with older ones too.)
+        let with_digest = |digest: &[u8]| {
+            let mut other = ps.clone();
+            other.dxil[4..20].copy_from_slice(digest);
+            other
+        };
+        if host.pipeline(&vs, &with_digest(&[0u8; 16])).is_ok() {
+            eprintln!("runtime does not check container digests; refusal checks skipped");
+            return;
+        }
+        let mut wrong = ps.dxil[4..20].to_vec();
+        wrong[0] ^= 1;
+        assert!(
+            host.pipeline(&vs, &with_digest(&wrong)).is_err(),
+            "digest {wrong:02x?} accepted"
+        );
     }
 
     #[test]

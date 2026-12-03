@@ -403,6 +403,9 @@ pub(crate) struct State {
     /// it has any ([`State::set_targets`]): per view the host texture (0:
     /// a null view) and what its descriptor says.
     host_targets: Option<(Vec<TargetKey>, Option<TargetKey>)>,
+    /// Formats actually recorded by OMSetRenderTargets. The title may
+    /// overwrite its descriptor slots before the next draw.
+    native_targets: crate::pipeline::host::Bound,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -1027,6 +1030,7 @@ impl State {
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
         self.topology = topology;
+        self.native_targets.topology = topology;
         self.topology_set = true;
         let host = match topology {
             RECTANGLES => 4,
@@ -1164,6 +1168,11 @@ impl State {
                 continue;
             };
             self.targets.push(record.resource as usize);
+            // A drawn target of a kind copied back goes to title memory as
+            // one a shader writes through unordered access does
+            // ([`crate::texback`]): the phone camera's photo is drawn, and
+            // the title's CPU encodes it from memory (it stored zeros).
+            list.render_target_written(record.resource);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             views.push((Some(texture), record.desc()));
@@ -1189,6 +1198,30 @@ impl State {
         );
         if self.host_targets.as_ref() == Some(&now) {
             return;
+        }
+        // Tests can construct a native pipeline directly through the device entry point.
+        if crate::device::native_graphics_on() || cfg!(test) {
+            let mut samples = None;
+            let mut format = |texture: Option<&ID3D12Resource>, view: Option<DXGI_FORMAT>| {
+                let view = view.filter(|f| f.0 != 0);
+                if let Some(texture) = texture
+                    && (view.is_none() || samples.is_none())
+                {
+                    // SAFETY: this resource is live while its view is recorded.
+                    let desc = unsafe { texture.GetDesc() };
+                    samples.get_or_insert(desc.SampleDesc.Count);
+                    return view.unwrap_or(desc.Format);
+                }
+                view.unwrap_or_default()
+            };
+            self.native_targets.targets.clear();
+            self.native_targets
+                .targets
+                .extend(views.iter().map(|(r, v)| format(*r, v.map(|d| d.Format))));
+            self.native_targets.depth = dsv.as_ref().map_or_else(DXGI_FORMAT::default, |(r, v)| {
+                format(Some(r), v.depth_desc().map(|d| d.Format))
+            });
+            self.native_targets.samples = samples.unwrap_or(1);
         }
         self.host_targets = Some(now);
         let rtvs: Vec<_> = views
@@ -1341,6 +1374,9 @@ impl State {
         };
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
+        }
+        if kind == victory_shader::emit::USER_MEMORY_CARD {
+            return crate::um::card_words()[dword as usize & 3];
         }
         if kind == victory_shader::emit::USER_RECORDS {
             return match self.heaps[0] {
@@ -1540,23 +1576,8 @@ impl State {
         true
     }
 
-    fn bound(&self) -> crate::pipeline::host::Bound {
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
-        crate::pipeline::host::Bound {
-            targets: self
-                .target_handles
-                .iter()
-                .map(|&h| crate::descriptor::rtv_record(h).and_then(|r| r.desc()).map_or(DXGI_FORMAT_UNKNOWN, |d| d.Format))
-                .collect(),
-            depth: crate::descriptor::dsv_record(self.depth_handle).and_then(|r| r.depth_desc()).map_or(DXGI_FORMAT_UNKNOWN, |d| d.Format),
-            samples: self
-                .targets
-                .iter()
-                .chain((self.depth != 0).then_some(&self.depth))
-                .find_map(|&t| crate::resource::host_resource(t as This))
-                .map_or(1, |r| unsafe { r.GetDesc() }.SampleDesc.Count),
-            topology: self.topology,
-        }
+    fn draw_pipeline<'a>(&self) -> Option<&'a HostPipeline> {
+        crate::pipeline::host_pipeline_for_draw(self.pipeline as This, &self.native_targets)
     }
 
     fn probe(&self, how: &str) {
@@ -1587,12 +1608,7 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
-        if crate::pipeline::is_native_graphics(self.pipeline as This)
-            && !crate::pipeline::native_bind(self.pipeline as This, || self.bound())
-        {
-            return false;
-        }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.draw_pipeline() else {
             self.probe(if indexed { "indexed" } else { "draw" });
             return false;
         };
@@ -1845,11 +1861,16 @@ impl State {
             // copied back into title memory afterwards.
             let writes = (t.stores) && !crate::pipeline::builder_quarantined(self.pipeline as This);
             // Title memory by address: what the shader finds it by.
-            let memory = if t
+            let uses_memory = t
                 .host
                 .root_srvs
-                .contains(&victory_shader::emit::SLOT_MEMORY)
-            {
+                .contains(&victory_shader::emit::SLOT_MEMORY);
+            let uses_card = t
+                .host
+                .user_data
+                .iter()
+                .any(|u| u.root == RootType::Other(victory_shader::emit::USER_MEMORY_CARD));
+            let memory = if uses_memory || uses_card {
                 // Only through a store by address: what it stores through
                 // views is declared with them.
                 let use_ = if crate::pipeline::is_builder(self.pipeline as This)
@@ -1859,13 +1880,30 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
-                let Some(ready) = self.memory_ready(list, t, compute, use_) else {
-                    once!(
-                        "a shader that reads title memory by address without a view heap to hold its views: the draw is dropped"
-                    );
-                    return false;
-                };
-                Some(ready)
+                #[cfg(feature = "diagnostics")]
+                let readying = crate::clock::Instant::now();
+                let ready = self.memory_ready(list, t, compute, use_);
+                #[cfg(feature = "diagnostics")]
+                BURST_PARTS[1].fetch_add(readying.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                if uses_card {
+                    let barrier = D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        ..Default::default()
+                    };
+                    // SAFETY: an open list; global UAV barrier flushes BVH builder writes
+                    // before hardware image_bvh64_intersect_ray reads raw title addresses.
+                    unsafe { l.ResourceBarrier(&[barrier]) };
+                }
+                match ready {
+                    Some(ready) => Some(ready),
+                    None if uses_memory => {
+                        once!(
+                            "a shader that reads title memory by address without a view heap to hold its views: the draw is dropped"
+                        );
+                        return false;
+                    }
+                    None => None,
+                }
             } else {
                 None
             };
@@ -1973,6 +2011,53 @@ impl State {
                             },
                             None => {
                                 once!("a shader picks buffers from a view heap that is not set")
+                            }
+                        }
+                        continue;
+                    }
+                    if srv
+                        && (victory_shader::emit::SLOT_TLAS_BASE..=victory_shader::emit::SLOT_TLAS_MAX)
+                            .contains(&slot)
+                    {
+                        // (`VICTORY_HW_RT=1`, only there in a
+                        // translation): the host structure of the console
+                        // structure whose address is in the descriptor the
+                        // title's table holds there (the empty one, counted,
+                        // if none was built). (Port of VIctory-NVIDIA PR #3706.)
+                        let source = t.ray_queries.tlas_srvs.iter().find(|&&(s, _, _)| s == slot);
+                        let console_va =
+                            source.map_or(0, |&(_, table, dword)| self.view_address(compute, table, dword));
+                        // (Diagnostics, logged once per missed address: the
+                        // program, and the descriptor the address came from.)
+                        let describe = || {
+                            let view = source.and_then(|&(_, table, dword)| {
+                                match self.roots_ref(compute).get(usize::from(table)) {
+                                    Some(&Root::Table(at)) => crate::descriptor::view(at + u64::from(dword) * 4),
+                                    _ => None,
+                                }
+                            });
+                            format!(
+                                "program {} slot {slot} source (table, dword) {:?} view {view:?}",
+                                stage.shader.hash,
+                                source.map(|&(_, table, dword)| (table, dword)),
+                            )
+                        };
+                        let gpu = crate::hwrt::tlas_gpu_va(list, console_va, describe);
+                        if gpu == 0 {
+                            once!(
+                                slot,
+                                "a lifted ray query, but no hardware ray tracing on the card (no DXR 1.1): its \
+                                 dispatches are dropped; run without VICTORY_HW_RT=1"
+                            );
+                            return false;
+                        }
+                        // SAFETY: an open list; `tlas_gpu_va` keeps the host
+                        // structure on it.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootShaderResourceView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootShaderResourceView(param, gpu);
                             }
                         }
                         continue;
@@ -2402,14 +2487,31 @@ impl State {
                     "could not copy the descriptor table at {table:#x}"
                 ));
             }
-            let Some(direct) = table.checked_sub(space).filter(|&at| at < REACH) else {
+            let bytes = u64::from(group.max_dword) * 4 + 32;
+            let Some(direct) = table
+                .checked_sub(space)
+                .filter(|&at| at.checked_add(bytes).is_some_and(|end| end <= REACH))
+            else {
+                // Unplaced descriptor heaps (e.g. console FidelityFX) live in
+                // PortHeap above the GPU's direct 3.5 GiB reach: copy the table
+                // into the reachable aside ring, just like CPU-only reservations.
+                let n = group.max_dword / 8 + 1;
+                if self.heap_of(table).is_some_and(|h| {
+                    h.index(table)
+                        .is_some_and(|i| u64::from(i) + u64::from(n) <= u64::from(h.count()))
+                }) && let Some(copy) = self.beside(list, table, n, &[])
+                {
+                    made.push((group.slot, self.scan(list, c, group, table, copy, compute)));
+                    continue;
+                }
                 once!(
                     table = format_args!("{table:#x}"),
                     "a descriptor table outside the card's first reach of title memory reads nothing"
                 );
                 continue;
             };
-            crate::um::lazy::want(table as usize, group.max_dword as usize * 4 + 32);
+            crate::um::lazy::want(table as usize, bytes as usize);
+            crate::um::heat(table, bytes);
             made.push((
                 group.slot,
                 self.scan(list, c, group, table, direct as u32, compute),
@@ -2470,6 +2572,13 @@ impl State {
             let words = unsafe { (at as *const [u32; 4]).read_volatile() };
             if words[0] != crate::descriptor::VIEW_TAG {
                 continue;
+            }
+            if words[3] & BUFFER != 0
+                && crate::um::residency::sampling()
+                && crate::um::residency::fresh(u64::from(words[2]) << 32 | u64::from(words[1]))
+                && let Some((start, len)) = crate::records::place(at)
+            {
+                crate::um::heat(start, len);
             }
             if words[3] & BUFFER != 0 && words[3] & SLOT == 0 {
                 let written = match kind {
@@ -3462,6 +3571,16 @@ impl State {
                 };
                 if same {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
+                    // Looked at again next frame only where the write watch
+                    // answered (0: it did not; no watch covers title memory
+                    // on the card): there the next look asks the watch and
+                    // reads nothing. Without one every look reads the 48
+                    // KiB again, and a texture that changed once was read
+                    // every frame for the rest of the run, from the card's
+                    // memory at 20-45 MB/s (3,000 reads and 4 s of waiting
+                    // per 30 s in a still scene). Such a texture goes on to
+                    // the later looks instead.
+                    let watch = watch.filter(|&since| since != 0);
                     match (watch, RECHECK_FRAMES.get(usize::from(looks) + 1)) {
                         (None, _) if blank => {
                             let wait = BLANK_RECHECK_FRAMES << looks.min(3);
@@ -3969,6 +4088,8 @@ impl State {
         use crate::host::rtstamps::Kind;
         if crate::pipeline::is_builder(self.pipeline as This) {
             Kind::Builder
+        } else if p.stages.iter().any(|s| s.translated().ray_queries.lifted() > 0) {
+            Kind::Lifted
         } else if p.stages.iter().any(|s| {
             s.translated()
                 .host
@@ -3983,6 +4104,17 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+        #[cfg(feature = "diagnostics")]
+        let began =
+            crate::pipeline::is_builder(self.pipeline as This).then(crate::clock::Instant::now);
+        self.dispatch_now(list, x, y, z, flags);
+        #[cfg(feature = "diagnostics")]
+        if let Some(began) = began {
+            builder_burst(began.elapsed().as_nanos() as u64);
+        }
+    }
+
+    fn dispatch_now(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
         #[cfg(feature = "diagnostics")]
@@ -4020,7 +4152,12 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
-        if !self.bind(list, p, true) || (self.planes_due(list) && !self.bind(list, p, true)) {
+        #[cfg(feature = "diagnostics")]
+        let binding = crate::clock::Instant::now();
+        let bound = self.bind(list, p, true) && (!self.planes_due(list) || self.bind(list, p, true));
+        #[cfg(feature = "diagnostics")]
+        BURST_PARTS[0].fetch_add(binding.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if !bound {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
@@ -4030,12 +4167,16 @@ impl State {
             return;
         }
         #[cfg(feature = "diagnostics")]
+        let noting = crate::clock::Instant::now();
+        #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_builder(self.pipeline as This) {
             crate::capture::op(list as *const _ as usize, || format!("builder {}", p.name));
             self.list_dropped_roots([x, y, z]);
         }
+        #[cfg(feature = "diagnostics")]
+        BURST_PARTS[2].fetch_add(noting.elapsed().as_nanos() as u64, Ordering::Relaxed);
         // Counted in threads: whole groups of them, and the program is told
         // how many of the last one run, where it asks (its `bind` set that to
         // all of them).
@@ -4061,12 +4202,17 @@ impl State {
                 };
             }
         }
+        if crate::hwrt::requested()
+            && let Some(s) = p.stages.first()
+        {
+            crate::hwrt::note_dispatch(&s.translated().ray_queries);
+        }
         #[cfg(feature = "diagnostics")]
         let probed = self.probe_before(list, p, [x, y, z]);
         #[cfg(feature = "diagnostics")]
         self.follow(list, true, "before");
         #[cfg(feature = "diagnostics")]
-        let stamp = crate::host::rtstamps::before(&list.list);
+        let stamp = crate::host::rtstamps::before(&list.list, || self.stamp_kind(p));
         // SAFETY: an open list with everything set.
         #[cfg(feature = "diagnostics")]
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
@@ -4121,7 +4267,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&mut self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, RADIANCE, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -4184,6 +4330,7 @@ impl State {
             Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
+            Role::Alpha => ALPHA,
             Role::Reflected => crate::ambient::REFLECTIONS,
             Role::ReflectedAlpha => crate::ambient::REFLECTIONS_ALPHA,
             _ => unreachable!(),
@@ -4206,7 +4353,7 @@ impl State {
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         if of.Format.0 != format
             || (seen.Width, seen.Height) != (of.Width, of.Height)
-            || volume != (role == Role::Air)
+            || volume != matches!(role, Role::Air | Role::Alpha)
         {
             once!(
                 ?role,
@@ -4413,7 +4560,7 @@ impl State {
         if !compute {
             written.extend(self.targets.iter().copied());
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.draw_pipeline() else {
             return (written, read);
         };
         for stage in &p.stages {
@@ -4450,7 +4597,7 @@ impl State {
     #[cfg(feature = "diagnostics")]
     fn op_text(&self, kind: String, compute: bool) -> String {
         use std::fmt::Write;
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.draw_pipeline() else {
             return kind;
         };
         let mut text = format!("{kind} {}", p.name);
@@ -4548,7 +4695,7 @@ impl State {
         const GLOBAL: u32 = 688;
         const DRAW_CONSTANTS: u32 = 56;
         let wanted = list_slots();
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.draw_pipeline() else {
             return String::new();
         };
         let Some(stage) = p
@@ -4752,7 +4899,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.follow(list, false, "before");
                     #[cfg(feature = "diagnostics")]
-                    if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                    if let Some(p) = self.draw_pipeline() {
                         list.ran_indirect(
                             p.pso.as_raw() as usize,
                             &p.name,
@@ -4770,13 +4917,13 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     let _sample = crate::host::rtstamps::sample(|| &list.list, "game: mesh");
                     #[cfg(feature = "diagnostics")]
-                    if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                    if let Some(p) = self.draw_pipeline() {
                         self.tiled(list, p, false, false, None);
                     }
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
                     #[cfg(feature = "diagnostics")]
                     drop(_sample);
-                    self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+                    self.drew(list, self.draw_pipeline());
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
@@ -4934,7 +5081,7 @@ impl State {
     /// builds).
     #[cfg(feature = "diagnostics")]
     fn reads(&self, compute: bool) -> Vec<String> {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.draw_pipeline() else {
             return vec!["no host pipeline".into()];
         };
         let mut out = Vec::new();
@@ -4957,66 +5104,38 @@ impl State {
         out
     }
 
-    /// Frame generation: at a full-screen draw that lays the UI layer over
-    /// the frame ([`crate::pipeline::host::HostPipeline::over`]), the target
-    /// as it is before it ([`crate::framegen::keep_before_ui`]).
-    #[cfg(feature = "diagnostics")]
-    fn keep_frame_before_ui(&self, list: &HostList) {
-        const COPY_SOURCE: u32 = 0x800;
-        if !crate::framegen::enabled() || self.targets.len() != 1 {
-            return;
+    /// `VICTORY_UI_SCALE` (below 1): the viewport the title's UI layer is
+    /// laid over the frame with, made smaller about the centre ([`ui_scale`]).
+    /// Only the full-screen draw of a pipeline that lays premultiplied colour
+    /// over an RGBA8 target ([`crate::pipeline::host::HostPipeline::over`])
+    /// over the whole target: the interface is made for a television across
+    /// a room, and fills a monitor in front of the player.
+    fn ui_viewport(&self) -> Option<D3D12_VIEWPORT> {
+        let scale = ui_scale();
+        if scale >= 0.999 || self.targets.len() != 1 {
+            return None;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
         if !p.over {
-            return;
+            return None;
         }
-        let target = self.targets[0] as This;
-        let (Some(host), Some(texture)) = (crate::host::host(), crate::resource::host_resource(target).cloned()) else {
-            return;
-        };
-        crate::list::ensure_state(list, target, COPY_SOURCE);
-        crate::framegen::keep_before_ui(&host.device, list, &texture);
-    }
-
-    /// Frame generation: the UI layer that draw lays over the frame goes to
-    /// the proxy swap chain instead ([`crate::framegen::keep_ui_layer`]);
-    /// true if the draw is to be left out.
-    #[cfg(feature = "diagnostics")]
-    fn ui_layer_to_proxy(&self, list: &HostList) -> bool {
-        const SHADER_READ: u32 = 0x40 | 0x80;
-        if !crate::framegen::enabled() || self.targets.len() != 1 {
-            return false;
-        }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return false };
-        if !p.over {
-            return false;
-        }
-        let Some(target) = crate::resource::host_resource(self.targets[0] as This) else { return false };
+        let target = crate::resource::host_resource(self.targets[0] as This)?;
         // SAFETY: a live resource.
-        let size = unsafe { target.GetDesc() };
-        let size = [size.Width as u32, size.Height];
-        // The layer: the texture of the target's size its pixel stage reads.
-        let mut layer = None;
-        for stage in p.stages.iter().filter(|s| s.shader.stage == "pixel") {
-            for u in &stage.translated().used {
-                let (RootType::Table, Some(Root::Table(table))) = (u.root, self.roots_ref(false).get(usize::from(u.slot))) else {
-                    continue;
-                };
-                let handle = table + u64::from(u.table_offset_dwords) * 4;
-                if let Some(View::Shader(r, _)) = crate::descriptor::view(handle)
-                    && let Some(t) = crate::resource::host_resource(r as This)
-                {
-                    // SAFETY: a live resource.
-                    let d = unsafe { t.GetDesc() };
-                    if [d.Width as u32, d.Height] == size {
-                        layer = Some((r as This, t.clone()));
-                    }
-                }
-            }
+        let desc = unsafe { target.GetDesc() };
+        let (wide, high) = (desc.Width as f32, desc.Height as f32);
+        let v = self.viewports.first()?;
+        if (v.Width - wide).abs() > 1.0 || (v.Height - high).abs() > 1.0 || v.TopLeftX != 0.0 || v.TopLeftY != 0.0 {
+            return None;
         }
-        let (Some((resource, texture)), Some(host)) = (layer, crate::host::host()) else { return false };
-        crate::list::ensure_state(list, resource, SHADER_READ);
-        crate::framegen::keep_ui_layer(&host.device, list, &texture, size)
+        UI_SCALED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(D3D12_VIEWPORT {
+            TopLeftX: (wide * (1.0 - scale) / 2.0).round(),
+            TopLeftY: (high * (1.0 - scale) / 2.0).round(),
+            Width: (wide * scale).round(),
+            Height: (high * scale).round(),
+            MinDepth: v.MinDepth,
+            MaxDepth: v.MaxDepth,
+        })
     }
 
     pub(crate) fn draw(
@@ -5030,17 +5149,9 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        // Frame generation (from Valhalla): the frame as it is before the
-        // title's UI layer, and the layer itself for the proxy swap chain
-        // (the draw is then left out): no smeared phone or minimap.
-        #[cfg(feature = "diagnostics")]
-        if vertices == 3 && instances == 1 {
-            self.keep_frame_before_ui(list);
-            if self.ui_layer_to_proxy(list) {
-                return;
-            }
-        }
-        let ready = self.prepare(list, false);
+        let supported = !crate::pipeline::fixed_triangle(self.pipeline as This)
+            || (self.topology, vertices, instances, first, first_instance) == (4, 3, 1, 0, 0);
+        let ready = supported && self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
@@ -5063,16 +5174,24 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let _sample = crate::host::rtstamps::sample(|| &list.list, "game: draw");
             #[cfg(feature = "diagnostics")]
-            if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+            if let Some(p) = self.draw_pipeline() {
                 self.tiled(list, p, false, false, None);
+            }
+            // The title's UI layer smaller about the centre (`VICTORY_UI_SCALE`).
+            let ui = if vertices == 3 && instances == 1 { self.ui_viewport() } else { None };
+            if let Some(ui) = ui {
+                crate::draw::viewports(list, &[ui]);
             }
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if ui.is_some() {
+                crate::draw::viewports(list, &self.viewports);
+            }
             #[cfg(feature = "diagnostics")]
             drop(_sample);
-            self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(list, self.draw_pipeline());
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -5085,13 +5204,13 @@ impl State {
     /// Whether the bound pipeline completes rectangles itself, in the
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
     fn completes_rects(&self) -> bool {
-        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+        self.draw_pipeline().is_some_and(|p| p.rects)
     }
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
     fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.draw_pipeline() else {
             return false;
         };
         let rects = u64::from(count / 3);
@@ -5159,7 +5278,9 @@ impl State {
         if lost {
             once!("indexed rectangles not drawn");
         }
-        let ran = !lost && self.prepare(list, true);
+        let ran = !lost
+            && !crate::pipeline::fixed_triangle(self.pipeline as This)
+            && self.prepare(list, true);
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
@@ -5169,7 +5290,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let _sample = crate::host::rtstamps::sample(|| &list.list, "game: draw");
             #[cfg(feature = "diagnostics")]
-            if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+            if let Some(p) = self.draw_pipeline() {
                 self.tiled(list, p, false, true, None);
             }
             unsafe {
@@ -5178,7 +5299,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             drop(_sample);
-            self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(list, self.draw_pipeline());
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -5294,14 +5415,13 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        if crate::pipeline::is_native_graphics(self.pipeline as This)
-            && !crate::pipeline::native_bind(self.pipeline as This, || self.bound())
-        {
+        if crate::pipeline::fixed_triangle(self.pipeline as This) {
+            why("fixed procedural triangle needs direct draw arguments");
             return false;
         }
         let made = match kind {
             DISPATCH => crate::pipeline::host_pipeline_for_dispatch(self.pipeline as This),
-            _ => crate::pipeline::host_pipeline(self.pipeline as This),
+            _ => self.draw_pipeline(),
         };
         let Some(p) = made else {
             self.probe(&format!("indirect {kind}"));
@@ -5498,6 +5618,14 @@ impl State {
             why("prepare failed");
             return false;
         }
+        // (The title's traversal programs run indirect too: counted as a
+        // direct dispatch is.)
+        if kind == DISPATCH
+            && crate::hwrt::requested()
+            && let Some(s) = p.stages.first()
+        {
+            crate::hwrt::note_dispatch(&s.translated().ray_queries);
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(
@@ -5513,7 +5641,7 @@ impl State {
         // host copies are kept alive by the list, and the signature is cached.
         #[cfg(feature = "diagnostics")]
         let stamp = if kind == DISPATCH {
-            crate::host::rtstamps::before(&list.list)
+            crate::host::rtstamps::before(&list.list, || self.stamp_kind(p))
         } else {
             None
         };
@@ -6020,6 +6148,26 @@ const QUADS: u32 = 19;
 const QUAD_STRIP: u32 = 20;
 
 /// Fixed-function state, straight onto the host list.
+/// `VICTORY_UI_SCALE=<0.5..1>`: the size of the title's interface on the
+/// screen (1: as the title draws it). Read once.
+pub(crate) fn ui_scale() -> f32 {
+    static SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| {
+        let scale = std::env::var("VICTORY_UI_SCALE")
+            .ok()
+            .and_then(|v| v.trim().replace(',', ".").parse::<f32>().ok())
+            .filter(|s| (0.5..=1.0).contains(s))
+            .unwrap_or(1.0);
+        if scale < 1.0 {
+            tracing::info!(scale, "the title's interface is drawn smaller about the centre (VICTORY_UI_SCALE)");
+        }
+        scale
+    })
+}
+
+/// UI layers drawn smaller ([`State::ui_viewport`]), since the start.
+pub(crate) static UI_SCALED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
     // SAFETY: an open list.
     unsafe { list.list.RSSetViewports(viewports) };
@@ -6104,4 +6252,34 @@ mod record_hash_tests {
             assert_eq!(few.to_vec(), (0..n).map(|i| n - i).collect::<Vec<_>>());
         }
     }
+}
+
+#[cfg(feature = "diagnostics")]
+static BURST_PARTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+#[cfg(feature = "diagnostics")]
+fn builder_burst(nanos: u64) {
+    static FRAME: AtomicU64 = AtomicU64::new(0);
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    static NANOS: AtomicU64 = AtomicU64::new(0);
+    let frame = crate::frame::current();
+    let was = FRAME.swap(frame, Ordering::Relaxed);
+    if was != frame {
+        let (n, spent) = (COUNT.swap(0, Ordering::Relaxed), NANOS.swap(0, Ordering::Relaxed));
+        let parts: [f64; 3] =
+            std::array::from_fn(|k| BURST_PARTS[k].swap(0, Ordering::Relaxed) as f64 / 1e6);
+        let waited = crate::memory::waited();
+        if n >= 500 {
+            tracing::info!(
+                "builder burst: frame {was}: {n} dispatches of the structure builder, {:.1} ms recording them ({:.1} binding in all the frame's dispatches, {:.1} of that making memory by address ready, {:.1} of that waiting for its lock; {:.1} noting them for diagnostics)",
+                spent as f64 / 1e6,
+                parts[0],
+                parts[1],
+                waited,
+                parts[2]
+            );
+        }
+    }
+    COUNT.fetch_add(1, Ordering::Relaxed);
+    NANOS.fetch_add(nanos, Ordering::Relaxed);
 }
