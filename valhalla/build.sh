@@ -15,14 +15,26 @@ H="$(cd "$H" && pwd)"
 
 if [ "${1:-diag}" = drivers ]; then
   D="$H/build/deps"; mkdir -p "$D"
-  src() { # name url ref: a shallow checkout with patches/<name>.patch applied
-    local d="$D/$1"
+  src() { # name url ref: a shallow checkout with patches/<name>.patch applied, and patches/<name>.<submodule>.patch
+           # to a submodule (e.g. vkd3d.dxil-spirv.patch). When the patches change, they are applied again.
+    local d="$D/$1" p="$REPO/patches/$1.patch" subs=() sub
+    for sub in "$REPO/patches/$1".*.patch; do [ -f "$sub" ] && subs+=("$sub"); done
+    local stamp="$3 $(cat "$p" ${subs[@]+"${subs[@]}"} | sha256sum)"
     [ -d "$d/.git" ] || { git init -q "$d"; git -C "$d" remote add origin "$2"; }
-    if [ ! -f "$d/.git/valhalla-done" ]; then
-      git -C "$d" fetch -q --depth 1 origin "$3"; git -C "$d" checkout -q --detach FETCH_HEAD
-      git -C "$d" submodule update -q --init --recursive --depth 1
-      git -C "$d" apply --index "$REPO/patches/$1.patch"; touch "$d/.git/valhalla-done"
-    fi
+    [ "$(cat "$d/.git/valhalla-stamp" 2>/dev/null)" = "$stamp" ] && return
+    echo "$1 $3: applying the patches"
+    git -C "$d" fetch -q --depth 1 origin "$3"
+    git -C "$d" submodule -q foreach --recursive 'git reset -q --hard || true'
+    git -C "$d" reset -q --hard; git -C "$d" checkout -q --detach FETCH_HEAD
+    git -C "$d" submodule update -q --init --recursive --depth 1
+    git -C "$d" apply --index "$p"
+    for sub in ${subs[@]+"${subs[@]}"}; do
+      local name="${sub##*/}"; name="${name#*.}"; name="${name%.patch}"
+      local path; path=$(git -C "$d" submodule -q foreach --recursive 'echo "$displaypath"' | awk -F/ -v n="$name" '$NF == n && !f {print; f = 1}')
+      [ -n "$path" ] || { echo "submodule $name for $sub not found"; exit 1; }
+      git -C "$d/$path" apply --index "$sub"
+    done
+    echo "$stamp" > "$d/.git/valhalla-stamp"
   }
   src mesa https://gitlab.freedesktop.org/mesa/mesa.git mesa-26.3.1
   [ -f "$D/mesa/build/build.ninja" ] || meson setup "$D/mesa/build" "$D/mesa" --prefix "$H/drivers/mesa" --buildtype release -Db_ndebug=true \

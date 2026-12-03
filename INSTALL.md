@@ -108,7 +108,12 @@ Without the launcher:
 valhalla/play.sh                                   # 1920x1080, no upscaler
 XOUT=2560x1440 FSR=1 valhalla/play.sh              # 1440p with FSR 4 Quality
 XOUT=2560x1440 FSR=1 FG=1 valhalla/play.sh         # plus frame generation
+XOUT=2560x1440 FSR=1 VICTORY_BVH_BUILDER=1 valhalla/play.sh                  # ray tracing (experimental)
+XOUT=2560x1440 FSR=1 VICTORY_BVH_BUILDER=1 VICTORY_HW_RT=1 valhalla/play.sh  # on the card's RT hardware
 ```
+
+Ray tracing is experimental: textures can be wrong or missing with it. Hardware ray tracing needs about 15 GB
+of video memory.
 
 **Controls:** a controller works (DualSense/DualShock through SDL). Mouse and keyboard work as on a PC: click
 into the window to capture the mouse, Esc or P frees it. F3 shows or hides the stats panel.
@@ -123,6 +128,7 @@ into the window to capture the mouse, Esc or P frees it. F3 shows or hides the s
 | the mouse does not turn the camera | keep `VICTORY_NATIVE_INPUT=0` and `VICTORY_ONE_PAD=1` (play.sh's defaults) |
 | crash in the first minutes | the title's own code; start again |
 | a very long first start | the pipelines are built once; later starts are quick |
+| stays in the loading screen | happens in about 2 starts in 10; start again |
 
 The log of the last run is in `../valhalla-xmem-home/logs/play.log`.
 
@@ -132,4 +138,6 @@ The log of the last run is in `../valhalla-xmem-home/logs/play.log`.
 git pull
 valhalla/build.sh            # the program
 valhalla/build.sh drivers    # only if patches/ changed
+valhalla/play.sh shaders     # if the shader translator changed: translate again
+valhalla/play.sh warm        # and build the pipelines of earlier runs ahead (about 6 minutes)
 ```
