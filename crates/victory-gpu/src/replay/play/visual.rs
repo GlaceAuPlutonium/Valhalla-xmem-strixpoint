@@ -300,7 +300,7 @@ pub fn compare(
     let staging = tempfile::Builder::new()
         .prefix(".victory-visual-")
         .tempdir_in(parent)?;
-    let mut html = String::from(include_str!("visual/header.html"));
+    let mut html = String::from(include_str!("visual/header.html.txt"));
     writeln!(
         html,
         "<p>Absolute differences in 8-bit SDR RGB. The mask lights up when any channel differs by more than {threshold}. Coordinates start at the top left.</p>"

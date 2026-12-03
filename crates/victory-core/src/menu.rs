@@ -314,7 +314,7 @@ mod tests {
 
     #[test]
     fn the_real_defaults_file_parses() {
-        let text = include_str!("../../../run.conf.default");
+        let text = include_str!("../../../run.conf.default.txt");
         let s = parse_defs(text);
         assert!(s.len() >= 24);
         assert!(
@@ -340,7 +340,7 @@ mod tests {
 
     #[test]
     fn all_real_defaults_choices_round_trip() {
-        let settings = parse_defs(include_str!("../../../run.conf.default"));
+        let settings = parse_defs(include_str!("../../../run.conf.default.txt"));
         for (row, setting) in settings.iter().enumerate() {
             for choice in &setting.choices {
                 let conf = format!("{}={choice}\n", setting.name);

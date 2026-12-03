@@ -18,7 +18,7 @@ if [ ! -d "${GAME:-}" ] && [ ! -f "$root/run.conf" ] && [ -t 0 ]; then
       {
         echo "GAME=$GAME"
         echo
-        sed -E 's/^([A-Za-z0-9_]+=)/#\1/' "$root/run.conf.default" 2>/dev/null
+        sed -E 's/^([A-Za-z0-9_]+=)/#\1/' "$root/run.conf.default.txt" 2>/dev/null
       } > "$root/run.conf"
       echo "Saved to $root/run.conf"
       break
@@ -68,7 +68,7 @@ if [ -f "$root/run.conf" ]; then
   source "$root/run.conf"
   set +a
 fi
-export VICTORY_MENU_FILE=$(win "$root/local/menu.conf") VICTORY_MENU_DEFS=$(win "$root/run.conf.default")
+export VICTORY_MENU_FILE=$(win "$root/local/menu.conf") VICTORY_MENU_DEFS=$(win "$root/run.conf.default.txt")
 if [ -f "$root/local/menu.conf" ]; then
   # The in-game menu's settings (VICTORY_MENU=1, F1): plain NAME=value lines only.
   while IFS= read -r line; do

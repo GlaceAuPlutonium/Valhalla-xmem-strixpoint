@@ -71,8 +71,12 @@ VICTORY_POOL_MOVE=
 # copies; unset, by copies only where the CPU reads it under 1000 MB/s.
 VICTORY_CARD_PULL=
 
-# Also move to the card pages it was only shown, never read hot.
+# 0: pages the card was only shown, never read hot, stay where they are
+# (on here: they keep about 800 MB more on a 16 GB card, 2 ms less GPU time).
 VICTORY_PAGES_SEEN=
+
+# 1: our own reads of title memory on the card take its pages down.
+VICTORY_READ_DOWN=
 
 # MiB of RAM left to the rest of the system; the game stutters under 12 GiB.
 # choices: 2048|4096|8192|12288
@@ -107,7 +111,7 @@ VICTORY_SMALL_CULL=1.0
 # choices: -1.0|0.5|1.5|2.5|4.0
 VICTORY_VEHICLE_LOD_BIAS=0.0
 
-# RAGE 9 engine detail. All optional; unset keeps the title's own setting.
+# Engine detail. All optional; unset keeps the title's own setting.
 # Shadow map resolution (lower: softer shadows, fewer bytes).
 # choices: 512|768|1024|1280|1536|2048
 VICTORY_LOW_SHADOWS=
