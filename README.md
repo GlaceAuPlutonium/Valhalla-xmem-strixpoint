@@ -1,5 +1,8 @@
 # Valhalla-xmem
 
+This fork is meant to be be optimized for RDNA3.5 (Strix Point) iGPUs like the Radeon 890M.
+Currently testing with R9 HX370, Radeon 890M and 32GB shared LPDDR5X.
+
 A fork of [VIctory](https://github.com/Marvisak/VIctory), an Xbox Series runtime for PCs, that runs titles under
 Wine on Linux with an AMD graphics card. It is built on
 [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem), whose patched RADV driver maps the title's
