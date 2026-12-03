@@ -72,12 +72,14 @@ def key_art(game_dir: Path) -> list[Path]:
 
 RESOLUTIONS = ["1280x720", "1600x900", "1920x1080", "2560x1440", "3840x2160"]
 # Name, render scale (of the output) for AMD FSR.
+# Name, share of the output the game renders before FSR upscales it. The runtime takes 0.5 to 1.0
+# (VICTORY_FFX_SCALE); more is sharper (above all in the distance) and costs GPU time.
 FSR_QUALITY = [
     ("Native AA", 1.0),
+    ("Ultra Quality", 0.77),
     ("Quality", 0.6667),
     ("Balanced", 0.5882),
     ("Performance", 0.5),
-    ("Ultra Performance", 0.3333),
 ]
 # Name, frame interval the title is paced at (ms): whole vblanks of 60 Hz, as
 # on the console. (16 ms ticks put 30 fps video on a 2-2-2-3 tick cadence:
@@ -97,7 +99,8 @@ class Settings:
     console: str = "series-x"  # or "series-s": lighter settings, lower resolution
     reflections_hold: bool = True
     ambient: float = 0.8
-    ray_tracing: bool = False  # experimental, about a third slower
+    ray_tracing: bool = False  # experimental: 1440p FSR Quality ~35 instead of ~28 ms a frame
+    hw_ray_tracing: bool = False  # with ray_tracing: the card's ray-tracing hardware (VICTORY_HW_RT)
     safe_mode: bool = False  # without the newest, faster ways
     low_memory: bool = False  # for PCs with 16 GB
     pipeline_wait_ms: int = 30
@@ -105,6 +108,7 @@ class Settings:
     skip_intro: bool = True
     mouse_keyboard: bool = True  # PC controls: mouse turns the camera (VICTORY_KBM_PC)
     mouse_sens: float = 1.0
+    ui_scale: float = 1.0
     mouse_invert_y: bool = False
     f4_capture: bool = False  # F4 saves the next frame (for bug reports)
     hw_log: bool = True
@@ -136,9 +140,8 @@ class Settings:
 
 
 PRESETS: dict[str, dict] = {
-    # Valhalla-xmem (30.11.2026, RX 9070 XT, Ryzen 5 7500F, free roam): 1440p with FSR 4 Quality 26.1 ms
-    # a frame (run 226), without FSR ~26-32 ms (runs 196, 204-212). Series S stops within a second
-    # (Valhalla, 29.11.), so Series X.
+    # Valhalla-xmem (RX 9070 XT, Ryzen 5 7500F): 1440p with FSR 4 Quality ~28 ms a frame.
+    # Series S stops within a second, so Series X.
     "Low": dict(resolution="1920x1080", upscaler="fsr", fsr_quality="Performance", frame_cap="30 fps", console="series-x",
                 ray_tracing=False),
     "Medium": dict(resolution="1920x1080", upscaler="fsr", fsr_quality="Quality", frame_cap="60 fps", console="series-x",
@@ -176,21 +179,30 @@ def launch_env(s: Settings) -> dict[str, str]:
         "VICTORY_PANEL": "1" if s.stats_overlay else "0",
         "VICTORY_KBM_PC": "1" if s.mouse_keyboard else "0",
         "VICTORY_MOUSE_SENS": f"{s.mouse_sens:g}",
+        "VICTORY_UI_SCALE": f"{s.ui_scale:g}",
         "VICTORY_MOUSE_INVERT_Y": "1" if s.mouse_invert_y else "0",
         "VICTORY_BVH_BUILDER": "1" if s.ray_tracing else "0",
         "GAME": str(s.game_path()),
         **data_env(),
     }
+    if s.ray_tracing and s.hw_ray_tracing:
+        env["VICTORY_HW_RT"] = "1"
     if s.skip_intro:
         # Enter every 2 s up to 40 s: through the opening screens (as Valhalla's SKIP_INTRO).
         env["KEYS"] = ",".join(f"{t}:Enter" for t in range(8, 41, 2))
     if s.console == "series-s":
         env["CONSOLE"] = "series-s"
+    if s.f4_capture:
+        env["CAPTURE"] = "1"
     if s.upscaler == "fsr":
         env["FSR"] = "1"
         if s.frame_generation:
             env["FG"] = "1"
         env["VICTORY_FFX_SCALE"] = f"{dict(FSR_QUALITY).get(s.fsr_quality, 0.6667):g}"
+    elif s.fsr_quality != "Quality":
+        # The game's own upscaler renders at 2/3 of the output (as the Xbox: 1440p for 4K);
+        # VICTORY_RENDER_SCALE replaces that share. Quality leaves the game's own 2/3 alone.
+        env["VICTORY_RENDER_SCALE"] = f"{dict(FSR_QUALITY).get(s.fsr_quality, 0.6667):g}"
     return env
 
 
@@ -685,7 +697,9 @@ def run_window() -> int:
             self.fsr_quality = QComboBox()
             for name, scale in FSR_QUALITY:
                 self.fsr_quality.addItem(f"{name} ({scale * 100:.0f}%)", name)
-            rows.add("FSR quality", "The share of the output the game renders before upscaling.", self.fsr_quality)
+            rows.add("Render quality", "The share of the output the game renders before upscaling (AMD FSR or the game's "
+                     "own; Quality = 2/3, as on the Xbox): higher is sharper, above all in the distance, and costs "
+                     "fps. Native AA renders at full size.", self.fsr_quality)
             self.fsr4 = Toggle()
             self.frame_generation = Toggle()
             rows.add("Frame generation", "AMD frame generation (needs AMD FSR): about 40% more frames on screen "
@@ -704,8 +718,13 @@ def run_window() -> int:
             rows.add("Indirect light", "The strength of the light that stands in for ray-traced bounce light.", slider)
             self.reflections_hold = Toggle()
             self.ray_tracing = Toggle()
-            rows.add("Ray tracing", "Experimental. The game's ray-traced indirect light, about a third slower.",
+            rows.add("Ray tracing", "Experimental. The game's ray-traced indirect light, about a fifth slower (1440p FSR Quality: ~35 instead of ~28 ms a frame).",
                      self.ray_tracing)
+            self.hw_ray_tracing = Toggle()
+            rows.add("Hardware ray tracing", "Experimental, needs Ray tracing. Traces the rays on the card's ray-tracing "
+                     "hardware: 1440p FSR Quality ~33 instead of ~35.5 ms a frame, but ~1.5 GB more video memory "
+                     "(up to ~15 of 16 GB). Its first start builds some pipelines.",
+                     self.hw_ray_tracing)
             v.addStretch(1)
             self.stack.addWidget(area)
 
@@ -737,6 +756,13 @@ def run_window() -> int:
                      self.stats_overlay)
             self.skip_intro = Toggle()
             rows.add("Skip the intro", "Presses Enter through the opening screens.", self.skip_intro)
+            self.ui_scale = QDoubleSpinBox()
+            self.ui_scale.setRange(0.5, 1.0)
+            self.ui_scale.setSingleStep(0.05)
+            self.ui_scale.setDecimals(2)
+            rows.add("Interface size", "The game's interface (HUD, menus, weapon wheel) is made for a TV across the room. "
+                     "Below 1.0 it is drawn smaller in the middle of the screen (0.8: four fifths). Not with frame generation.",
+                     self.ui_scale)
             rows = group(v, "Controls")
             self.mouse_keyboard = Toggle()
             rows.add("Mouse and keyboard", "PC controls: click into the window and the mouse turns the camera, "
@@ -750,6 +776,8 @@ def run_window() -> int:
             self.mouse_invert_y = Toggle()
             rows.add("Invert mouse Y", "Mouse forward looks down.", self.mouse_invert_y)
             self.f4_capture = Toggle()
+            rows.add("F4 frame capture", "F4 saves the frames shown next and lists their draws (data/captures), "
+                     "for picture faults: missing or flickering textures.", self.f4_capture)
             self.hw_log = Toggle()
             v.addStretch(1)
             self.stack.addWidget(area)
@@ -808,7 +836,7 @@ def run_window() -> int:
 
         # Settings <-> widgets.
         def toggles(self) -> list:
-            return [self.fsr4, self.frame_generation, self.reflections_hold, self.ray_tracing, self.safe_mode,
+            return [self.fsr4, self.frame_generation, self.reflections_hold, self.ray_tracing, self.hw_ray_tracing, self.safe_mode,
                     self.low_memory, self.stats_overlay, self.skip_intro, self.f4_capture, self.hw_log,
                     self.mouse_keyboard, self.mouse_invert_y]
 
@@ -820,6 +848,7 @@ def run_window() -> int:
             self.ambient.valueChanged.connect(self.changed)
             self.pipeline_wait.valueChanged.connect(self.changed)
             self.mouse_sens.valueChanged.connect(self.changed)
+            self.ui_scale.valueChanged.connect(self.changed)
 
         def show_settings(self) -> None:
             s = self.s
@@ -829,8 +858,10 @@ def run_window() -> int:
             self.ambient.setValue(int(round(s.ambient * 100)))
             self.reflections_hold.setChecked(s.reflections_hold)
             self.ray_tracing.setChecked(s.ray_tracing)
+            self.hw_ray_tracing.setChecked(s.hw_ray_tracing)
             self.upscaler.setCurrentIndex(max(0, self.upscaler.findData(s.upscaler)))
-            self.fsr_quality.setCurrentIndex(max(0, self.fsr_quality.findData(s.fsr_quality)))
+            found = self.fsr_quality.findData(s.fsr_quality)
+            self.fsr_quality.setCurrentIndex(found if found >= 0 else self.fsr_quality.findData("Quality"))
             self.fsr4.setChecked(s.fsr4)
             self.frame_generation.setChecked(s.frame_generation)
             (self.series_s if s.console == "series-s" else self.series_x).setChecked(True)
@@ -841,6 +872,7 @@ def run_window() -> int:
             self.skip_intro.setChecked(s.skip_intro)
             self.mouse_keyboard.setChecked(s.mouse_keyboard)
             self.mouse_sens.setValue(float(s.mouse_sens))
+            self.ui_scale.setValue(float(s.ui_scale))
             self.mouse_invert_y.setChecked(s.mouse_invert_y)
             self.f4_capture.setChecked(s.f4_capture)
             self.hw_log.setChecked(s.hw_log)
@@ -856,6 +888,7 @@ def run_window() -> int:
             s.ambient = self.ambient.value() / 100
             s.reflections_hold = self.reflections_hold.isChecked()
             s.ray_tracing = self.ray_tracing.isChecked()
+            s.hw_ray_tracing = self.hw_ray_tracing.isChecked()
             s.upscaler = self.upscaler.currentData()
             s.fsr_quality = self.fsr_quality.currentData()
             s.fsr4 = self.fsr4.isChecked()
@@ -868,6 +901,7 @@ def run_window() -> int:
             s.skip_intro = self.skip_intro.isChecked()
             s.mouse_keyboard = self.mouse_keyboard.isChecked()
             s.mouse_sens = round(self.mouse_sens.value(), 1)
+            s.ui_scale = round(self.ui_scale.value(), 2)
             s.mouse_invert_y = self.mouse_invert_y.isChecked()
             s.f4_capture = self.f4_capture.isChecked()
             s.hw_log = self.hw_log.isChecked()
@@ -875,10 +909,11 @@ def run_window() -> int:
         def refresh(self) -> None:
             s = self.s
             fsr = self.upscaler.currentData() == "fsr" and (FIDELITYFX / "amd_fidelityfx_upscaler_dx12.dll").exists()
-            for w in (self.fsr_quality, self.fsr4, self.frame_generation):
+            for w in (self.fsr4, self.frame_generation):
                 w.setEnabled(fsr)
+            self.hw_ray_tracing.setEnabled(self.ray_tracing.isChecked())
             self.ambient_label.setText(f"{self.ambient.value() / 100:.2f}")
-            up = f"FSR {'4' if s.fsr4 else '3.1'} {s.fsr_quality}" if s.upscaler == "fsr" else "GAME UPSCALER"
+            up = f"FSR {'4' if s.fsr4 else '3.1'} {s.fsr_quality}" if s.upscaler == "fsr" else f"GAME UPSCALER {s.fsr_quality}"
             chips = [s.resolution, up.upper(),
                      "FRAME GENERATION" if s.upscaler == "fsr" and s.frame_generation else "NO FRAME GENERATION",
                      "SERIES S" if s.console == "series-s" else "SERIES X", s.frame_cap.upper()]
@@ -965,7 +1000,7 @@ def run_window() -> int:
             else:
                 s = self.s
                 parts = [s.resolution,
-                         (f"FSR {'4' if s.fsr4 else '3.1'} {s.fsr_quality}" if s.upscaler == "fsr" else "Game upscaler"),
+                         (f"FSR {'4' if s.fsr4 else '3.1'} {s.fsr_quality}" if s.upscaler == "fsr" else f"Game upscaler {s.fsr_quality}"),
                          ("Frame generation" if s.upscaler == "fsr" and s.frame_generation else None),
                          ("Series S" if s.console == "series-s" else "Series X"), s.frame_cap]
                 self.status.setText("Ready")
@@ -1052,11 +1087,23 @@ def selftest() -> int:
     assert "CONSOLE" not in env and env["KEYS"].startswith("8:Enter,10:Enter"), env
     med = launch_env(apply_preset(Settings(), "Medium"))
     assert med["XOUT"] == "1920x1080", med
+    assert med["VICTORY_UI_SCALE"] == "1", med
     assert launch_env(apply_preset(Settings(), "Low"))["VICTORY_FFX_SCALE"] == "0.5"
+    assert all(0.5 <= scale <= 1.0 for _, scale in FSR_QUALITY), "the runtime takes 0.5 to 1.0"
+    assert launch_env(Settings(fsr_quality="Ultra Quality"))["VICTORY_FFX_SCALE"] == "0.77"
+    assert launch_env(Settings(fsr_quality="Native AA"))["VICTORY_FFX_SCALE"] == "1"
+    assert launch_env(Settings(fsr_quality="Ultra Performance"))["VICTORY_FFX_SCALE"] == "0.6667"
+    game = launch_env(Settings(upscaler="game", fsr_quality="Native AA"))
+    assert game["VICTORY_RENDER_SCALE"] == "1" and "VICTORY_FFX_SCALE" not in game and "FSR" not in game, game
+    assert "VICTORY_RENDER_SCALE" not in launch_env(Settings(upscaler="game", fsr_quality="Quality"))
+    assert "VICTORY_RENDER_SCALE" not in launch_env(Settings(upscaler="fsr", fsr_quality="Native AA"))
     assert "FSR" not in launch_env(Settings(upscaler="game"))
     fsr = launch_env(Settings(upscaler="fsr", resolution="1920x1080", fsr_quality="Quality"))
     assert fsr["FSR"] == "1" and fsr["VICTORY_FFX_SCALE"] == "0.6667", fsr
     assert launch_env(Settings(ray_tracing=True))["VICTORY_BVH_BUILDER"] == "1"
+    assert launch_env(Settings(ray_tracing=True, hw_ray_tracing=True))["VICTORY_HW_RT"] == "1"
+    assert "VICTORY_HW_RT" not in launch_env(Settings(ray_tracing=False, hw_ray_tracing=True))
+    assert "VICTORY_HW_RT" not in launch_env(Settings(ray_tracing=True)) and "VICTORY_HW_RT" not in env
     assert launch_env(Settings(frame_generation=True))["FG"] == "1" and "FG" not in launch_env(Settings())
     assert "FG" not in launch_env(Settings(upscaler="game", frame_generation=True))
     assert "KEYS" not in launch_env(Settings(skip_intro=False))
@@ -1066,7 +1113,7 @@ def selftest() -> int:
     # Saves and the log stay outside the source tree (docs/asset-policy.md).
     assert not inside_repo(Path(env["SAVES"])) and not inside_repo(LOG_FILE) and not inside_repo(DATA_ROOT)
     # Every variable the launcher sets is read: by play.sh or the runtime's sources.
-    every = Settings(upscaler="fsr", resolution="1920x1080", console="series-s", ray_tracing=True)
+    every = Settings(upscaler="fsr", resolution="1920x1080", console="series-s", ray_tracing=True, hw_ray_tracing=True)
     names = set(launch_env(every))
     sources = [LAUNCH] + list((REPO / "crates").rglob("*.rs")) + list((REPO / "apps").rglob("*.rs"))
     text = "\n".join(p.read_text(errors="replace") for p in sources if p.exists())

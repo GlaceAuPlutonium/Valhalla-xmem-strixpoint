@@ -4,7 +4,11 @@
 #   XOUT=2560x1440 valhalla/play.sh        another output size
 #   FSR=1 valhalla/play.sh                 AMD FSR 4 Quality (VICTORY_FFX_SCALE=0.5 for Performance)
 #   FSR=1 FG=1 valhalla/play.sh            plus AMD frame generation
+#   VICTORY_BVH_BUILDER=1 valhalla/play.sh ray tracing (VICTORY_HW_RT=1 as well: on the card's RT hardware)
+#   VICTORY_UI_SCALE=0.8 valhalla/play.sh  the title's interface smaller, in the middle (0.5-1, not with FG)
+#   CAPTURE=1 valhalla/play.sh             F4 saves the next frames and their draw lists to data/captures/
 #   valhalla/play.sh shaders               translate the title's shaders ahead (once, about a minute; no game)
+#   valhalla/play.sh warm                  build the pipelines of earlier runs ahead (after an update)
 # Unattended runs: SECS=<seconds> (time limit), KEYS=<VICTORY_KEYS>, SAVES=<folder> (another save folder),
 # LOG=<file>. Any other VICTORY_* variable can be put in front as well.
 # Quit by closing the window; the script then stops the wineserver.
@@ -62,7 +66,16 @@ for f in d3dcompiler_47.dll dxil.dll; do cmp -s "$H/dlls/$f" "$H/bin/$f" || cp "
 export VICTORY_GAME_DIR="$(win "$GAME")" VICTORY_CACHE_DIR="$(win "$H/data/cache")"
 export VICTORY_DATA_DIR="$(win "${SAVES:-$H/data/saves}")" VICTORY_DXIL="$(win "$H/dlls/dxil.dll")"
 export VICTORY_OUTPUT="${XOUT:-${VICTORY_OUTPUT:-1920x1080}}" VICTORY_FRAME_INTERVAL_MS="${VICTORY_FRAME_INTERVAL_MS:-16.667}"
-export VICTORY_BVH_BUILDER="${VICTORY_BVH_BUILDER:-0}"   # 1: ray tracing (about three times slower)
+export VICTORY_BVH_BUILDER="${VICTORY_BVH_BUILDER:-0}"   # 1: ray tracing
+if [ "$VICTORY_BVH_BUILDER" = 1 ]; then
+  # The structures in place: only then the card tests the nodes with its own instruction (log: "node test
+  # by the card's own instruction on=true"), as upstream's run.sh has it. 1440p FSR 4 Quality: ~35 instead
+  # of ~112 ms a frame.
+  export VICTORY_BVH_IN_PLACE="${VICTORY_BVH_IN_PLACE:-1}"
+else
+  # Hardware ray tracing (upstream PR #262) only works with ray tracing on.
+  unset VICTORY_HW_RT
+fi
 # Mouse and keyboard as on a PC: a click into the window captures the mouse, Esc/P frees it.
 export VICTORY_KBM_PC="${VICTORY_KBM_PC:-1}"
 # xmem's own mouse path (raw WM_INPUT) is on by default in the code and turns the mouse look above off;
@@ -83,13 +96,18 @@ if [ "${FSR:-0}" = 1 ]; then
 fi
 [ "${FG:-0}" = 1 ] && [ "${FSR:-0}" != 1 ] && { echo "Frame generation needs FSR=1"; exit 1; }
 [ -n "${KEYS:-}" ] && export VICTORY_KEYS="$KEYS"
+# CAPTURE=1: F4 saves the frames shown next (+3 and +6) with the list of their draws, for picture faults.
+if [ "${CAPTURE:-0}" = 1 ]; then mkdir -p "$H/data/captures"; export VICTORY_CAPTURE="$(win "$H/data/captures")"; fi
 
-if [ "${1:-}" = shaders ]; then
+EXE="${EXE:-$H/bin/victory.exe}"
+# shaders: translate the title's shaders ahead. warm: build the pipelines of earlier runs ahead (after an
+# update with a new translator, so the first run does not stutter).
+if [ "${1:-}" = shaders ] || [ "${1:-}" = warm ]; then
   cd "$H/bin"
-  "$WINE_BIN" "$H/bin/victory.exe" shaders "$(win "$GAME/${SHADERS:-shaders.rpf}")" 2>&1 | sed -u 's/\x1b\[[0-9;]*m//g'
+  if [ "$1" = shaders ]; then args=(shaders "$(win "$GAME/${SHADERS:-shaders.rpf}")"); else args=(warm --used); fi
+  "$WINE_BIN" "$EXE" "${args[@]}" 2>&1 | sed -u 's/\x1b\[[0-9;]*m//g'
   rc=${PIPESTATUS[0]}; "$WINESERVER_BIN" -k 2>/dev/null; exit $rc
 fi
-EXE="${EXE:-$H/bin/victory.exe}"
 run=("$WINE_BIN" "$EXE" run "$(win "$GAME/${GAME_EXE:-game.exe}")" --execute --console "${CONSOLE:-series-x}")
 [ -n "${SECS:-}" ] && run=(timeout "$SECS" "${run[@]}")
 LOG="${LOG:-$H/logs/play.log}"
