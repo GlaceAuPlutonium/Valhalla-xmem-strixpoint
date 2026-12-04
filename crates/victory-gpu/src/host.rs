@@ -154,6 +154,28 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// Two scales for [`vram_keep`], in percent (Valhalla-xmem), 100 = as upstream:
+/// `VICTORY_VRAM_BUDGET_PCT` (50 to 120) scales the budget the 80/86/92 %
+/// lines are taken of (above 100 the lines sit higher), and
+/// `VICTORY_VRAM_PATIENCE_PCT` (25 to 400) scales how long a texture must be
+/// idle before it goes (above 100 they wait longer). For a card whose memory
+/// is the RAM, where letting go and uploading again costs bandwidth.
+fn vram_scales() -> (u64, u64) {
+    static SCALES: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    *SCALES.get_or_init(|| {
+        let pct = |name: &str, low: u64, high: u64| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map_or(100, |v| v.clamp(low, high))
+        };
+        (
+            pct("VICTORY_VRAM_BUDGET_PCT", 50, 120),
+            pct("VICTORY_VRAM_PATIENCE_PCT", 25, 400),
+        )
+    })
+}
+
 /// How long host copies of textures the title fills must have been idle to
 /// be let go, in milliseconds, and how many bytes of them go at most (the
 /// longest idle first): none but those of ten minutes while what is in use
@@ -175,15 +197,28 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     if budget == 0 {
         return (5_000, u64::MAX);
     }
+    let (budget_pct, patience_pct) = vram_scales();
+    let budget = if budget_pct == 100 {
+        budget
+    } else {
+        budget / 100 * budget_pct
+    };
+    let wait = |ms: u64| {
+        if patience_pct == 100 {
+            ms
+        } else {
+            ms / 100 * patience_pct
+        }
+    };
     let share = |percent: u64| budget / 100 * percent;
     if used < share(80) {
         (KEPT_MS, u64::MAX)
     } else if used < share(86) {
-        (GENTLE_MS, (used - share(76)).min(GENTLE_CAP))
+        (wait(GENTLE_MS), (used - share(76)).min(GENTLE_CAP))
     } else if used < share(92) {
-        (ACTIVE_MS, (used - share(78)).min(ACTIVE_CAP))
+        (wait(ACTIVE_MS), (used - share(78)).min(ACTIVE_CAP))
     } else {
-        (URGENT_MS, (used - share(80)).min(URGENT_CAP))
+        (wait(URGENT_MS), (used - share(80)).min(URGENT_CAP))
     }
 }
 
@@ -291,7 +326,17 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 fn ram_idle_for(avail_phys: Option<u64>) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
     const KEPT_MS: u64 = 300_000;
-    if avail_phys.is_some_and(|avail| avail >= 12 * GIB) {
+    // `VICTORY_RAM_KEEP_GB` (Valhalla-xmem, 2 to 64, default 12): how much
+    // available RAM counts as plenty. On a 32 GB machine with an integrated
+    // GPU 12 GiB is a cliff that available RAM often sits just under.
+    static PLENTY_GIB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let plenty = *PLENTY_GIB.get_or_init(|| {
+        std::env::var("VICTORY_RAM_KEEP_GB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(12, |v| v.clamp(2, 64))
+    });
+    if avail_phys.is_some_and(|avail| avail >= plenty * GIB) {
         return KEPT_MS;
     }
     const NORMAL_MS: u64 = 10_000;

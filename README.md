@@ -52,6 +52,20 @@ Valhalla fork, FSR 4 under plain Wine, fixes for flickering, and memory settings
   "long frame" log line for every frame of 50 ms or more (upstream PR #258).
 - Scripts that keep everything outside the source tree: `valhalla/play.sh` and `valhalla/build.sh`.
 
+## Tuning for an integrated GPU (APU)
+
+Added for an APU such as the Ryzen AI 9 HX 370 with the Radeon 890M, where the card's memory is the RAM:
+
+- The runtime now also takes an integrated AMD GPU (device type 1), after any discrete one. Its default
+  `VICTORY_CARD_KEPT_MB` is 6144 instead of 12288 (set 12288 for the old behaviour).
+- `VICTORY_VRAM_BUDGET_PCT` (50 to 120, default 100) and `VICTORY_VRAM_PATIENCE_PCT` (25 to 400, default 100):
+  scale the budget that the 80/86/92 % texture-eviction lines are taken of, and how long a texture must be idle
+  before it goes. The defaults are upstream's behaviour exactly.
+- `VICTORY_RAM_KEEP_GB` (2 to 64, default 12): how much available RAM counts as plenty for the five-minute RAM caches.
+- `valhalla/build.sh`: `TARGET_CPU` (default `x86-64-v3`; it had no target-cpu before), `DIAG_FAST=1`,
+  `MESA_MARCH=native` for the drivers. Every build is also kept as `bin/victory-<cpu>-<profile>.exe`
+  (`EXE=... valhalla/play.sh`).
+
 ## Measured
 
 On one PC (Ryzen 5 7500F, 32 GB, Radeon RX 9070 XT 16 GB with resizable BAR, Arch-based Linux, Wine 11.23),

@@ -1,0 +1,256 @@
+diff --git a/README.md b/README.md
+index 4a0d190..0d5e479 100644
+--- a/README.md
++++ b/README.md
+@@ -49,6 +49,20 @@ Valhalla fork, FSR 4 under plain Wine, fixes for flickering, and memory settings
+   "long frame" log line for every frame of 50 ms or more (upstream PR #258).
+ - Scripts that keep everything outside the source tree: `valhalla/play.sh` and `valhalla/build.sh`.
+ 
++## Tuning for an integrated GPU (APU)
++
++Added for an APU such as the Ryzen AI 9 HX 370 with the Radeon 890M, where the card's memory is the RAM:
++
++- The runtime now also takes an integrated AMD GPU (device type 1), after any discrete one. Its default
++  `VICTORY_CARD_KEPT_MB` is 6144 instead of 12288 (set 12288 for the old behaviour).
++- `VICTORY_VRAM_BUDGET_PCT` (50 to 120, default 100) and `VICTORY_VRAM_PATIENCE_PCT` (25 to 400, default 100):
++  scale the budget that the 80/86/92 % texture-eviction lines are taken of, and how long a texture must be idle
++  before it goes. The defaults are upstream's behaviour exactly.
++- `VICTORY_RAM_KEEP_GB` (2 to 64, default 12): how much available RAM counts as plenty for the five-minute RAM caches.
++- `valhalla/build.sh`: `TARGET_CPU` (default `x86-64-v3`; it had no target-cpu before), `DIAG_FAST=1`,
++  `MESA_MARCH=native` for the drivers. Every build is also kept as `bin/victory-<cpu>-<profile>.exe`
++  (`EXE=... valhalla/play.sh`).
++
+ ## Measured
+ 
+ On one PC (Ryzen 5 7500F, 32 GB, Radeon RX 9070 XT 16 GB with resizable BAR, Arch-based Linux, Wine 11.23),
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 4a45c62..83898c7 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -154,6 +154,28 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
+     ok.then_some(m.ullAvailPhys)
+ }
+ 
++/// Two scales for [`vram_keep`], in percent (Valhalla-xmem), 100 = as upstream:
++/// `VICTORY_VRAM_BUDGET_PCT` (50 to 120) scales the budget the 80/86/92 %
++/// lines are taken of (above 100 the lines sit higher), and
++/// `VICTORY_VRAM_PATIENCE_PCT` (25 to 400) scales how long a texture must be
++/// idle before it goes (above 100 they wait longer). For a card whose memory
++/// is the RAM, where letting go and uploading again costs bandwidth.
++fn vram_scales() -> (u64, u64) {
++    static SCALES: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
++    *SCALES.get_or_init(|| {
++        let pct = |name: &str, low: u64, high: u64| {
++            std::env::var(name)
++                .ok()
++                .and_then(|v| v.trim().parse::<u64>().ok())
++                .map_or(100, |v| v.clamp(low, high))
++        };
++        (
++            pct("VICTORY_VRAM_BUDGET_PCT", 50, 120),
++            pct("VICTORY_VRAM_PATIENCE_PCT", 25, 400),
++        )
++    })
++}
++
+ /// How long host copies of textures the title fills must have been idle to
+ /// be let go, in milliseconds, and how many bytes of them go at most (the
+ /// longest idle first): none but those of ten minutes while what is in use
+@@ -175,15 +197,28 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
+     if budget == 0 {
+         return (5_000, u64::MAX);
+     }
++    let (budget_pct, patience_pct) = vram_scales();
++    let budget = if budget_pct == 100 {
++        budget
++    } else {
++        budget / 100 * budget_pct
++    };
++    let wait = |ms: u64| {
++        if patience_pct == 100 {
++            ms
++        } else {
++            ms / 100 * patience_pct
++        }
++    };
+     let share = |percent: u64| budget / 100 * percent;
+     if used < share(80) {
+         (KEPT_MS, u64::MAX)
+     } else if used < share(86) {
+-        (GENTLE_MS, (used - share(76)).min(GENTLE_CAP))
++        (wait(GENTLE_MS), (used - share(76)).min(GENTLE_CAP))
+     } else if used < share(92) {
+-        (ACTIVE_MS, (used - share(78)).min(ACTIVE_CAP))
++        (wait(ACTIVE_MS), (used - share(78)).min(ACTIVE_CAP))
+     } else {
+-        (URGENT_MS, (used - share(80)).min(URGENT_CAP))
++        (wait(URGENT_MS), (used - share(80)).min(URGENT_CAP))
+     }
+ }
+ 
+@@ -291,7 +326,17 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
+ fn ram_idle_for(avail_phys: Option<u64>) -> u64 {
+     const GIB: u64 = 1024 * 1024 * 1024;
+     const KEPT_MS: u64 = 300_000;
+-    if avail_phys.is_some_and(|avail| avail >= 12 * GIB) {
++    // `VICTORY_RAM_KEEP_GB` (Valhalla-xmem, 2 to 64, default 12): how much
++    // available RAM counts as plenty. On a 32 GB machine with an integrated
++    // GPU 12 GiB is a cliff that available RAM often sits just under.
++    static PLENTY_GIB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    let plenty = *PLENTY_GIB.get_or_init(|| {
++        std::env::var("VICTORY_RAM_KEEP_GB")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .map_or(12, |v| v.clamp(2, 64))
++    });
++    if avail_phys.is_some_and(|avail| avail >= plenty * GIB) {
+         return KEPT_MS;
+     }
+     const NORMAL_MS: u64 = 10_000;
+diff --git a/crates/victory-gpu/src/um.rs b/crates/victory-gpu/src/um.rs
+index 3777468..f61f31d 100644
+--- a/crates/victory-gpu/src/um.rs
++++ b/crates/victory-gpu/src/um.rs
+@@ -244,6 +244,11 @@ static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+ static LIVE_VRAM: AtomicU64 = AtomicU64::new(0);
+ 
+ const CARD_KEPT_FOR_HOST: u64 = 12 << 30;
++// An integrated GPU (an APU) has no card of its own: its "card memory" is the
++// same RAM as the title's, so the host does not need a big separate reserve.
++// Only a starting point: `VICTORY_CARD_KEPT_MB` still wins, and
++// `VICTORY_CARD_KEPT_MB=12288` gives the old behaviour back.
++const CARD_KEPT_FOR_HOST_INTEGRATED: u64 = 6 << 30;
+ const CARD_FOR_TITLE_AT_LEAST: u64 = 1 << 30;
+ 
+ const PAGES: usize = 1 << 21;
+@@ -494,7 +499,7 @@ fn symbol<T: Copy>(library: *mut c_void, name: &std::ffi::CStr) -> Option<T> {
+     Some(unsafe { std::mem::transmute_copy(&at) })
+ }
+ 
+-fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
++fn card_memory(memory: &MemoryProperties, integrated: bool) -> Option<(u32, u64)> {
+     let kinds = &memory.kinds[..memory.types as usize];
+     let kind = kinds
+         .iter()
+@@ -508,12 +513,23 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
+         return None;
+     }
+     // `VICTORY_CARD_KEPT_MB` (Valhalla-xmem): the card memory kept for the
+-    // host's own resources (12 GiB without it); the rest of what the CPU
+-    // reaches is room for title memory.
++    // host's own resources (12 GiB without it, 6 GiB on an integrated GPU);
++    // the rest of what the CPU reaches is room for title memory.
++    let default_kept = if integrated {
++        CARD_KEPT_FOR_HOST_INTEGRATED
++    } else {
++        CARD_KEPT_FOR_HOST
++    };
+     let kept = std::env::var("VICTORY_CARD_KEPT_MB")
+         .ok()
+         .and_then(|v| v.trim().parse::<u64>().ok())
+-        .map_or(CARD_KEPT_FOR_HOST, |mb| mb << 20);
++        .map_or(default_kept, |mb| mb << 20);
++    tracing::info!(
++        integrated,
++        reached_mb = reached >> 20,
++        kept_mb = kept >> 20,
++        "unified memory: card memory kept for the host's own resources"
++    );
+     Some((
+         kind as u32,
+         reached.saturating_sub(kept).max(CARD_FOR_TITLE_AT_LEAST),
+@@ -564,23 +580,32 @@ fn load() -> Option<Um> {
+     let mut count = 8u32;
+     let mut devices = [0usize; 8];
+     unsafe { enumerate(instance, &mut count, devices.as_mut_ptr()) };
+-    let mut picked = None;
++    // A discrete AMD card first (device type 2); failing that an AMD APU (type
++    // 1, integrated), whose card memory is the same RAM as the title's.
++    let mut picked: Option<(usize, bool)> = None;
+     for &physical in &devices[..count as usize] {
+         let mut p: DeviceProperties = unsafe { std::mem::zeroed() };
+         unsafe { properties(physical, &mut p) };
+-        if p.vendor == 0x1002 && p.kind == 2 {
+-            picked = Some(physical);
+-            break;
++        if p.vendor != 0x1002 {
++            continue;
++        }
++        match p.kind {
++            2 => {
++                picked = Some((physical, false));
++                break;
++            }
++            1 if picked.is_none() => picked = Some((physical, true)),
++            _ => {}
+         }
+     }
+-    let physical = picked?;
++    let (physical, integrated) = picked?;
+     let mut memory: MemoryProperties = unsafe { std::mem::zeroed() };
+     unsafe { memory_properties(physical, &mut memory) };
+     let kinds = &memory.kinds[..memory.types as usize];
+     let ram = kinds
+         .iter()
+         .position(|k| k.flags == HOST_VISIBLE | HOST_COHERENT | HOST_CACHED)? as u32;
+-    let vram = card_memory(&memory);
++    let vram = card_memory(&memory, integrated);
+ 
+     let priority = 1.0f32;
+     let queue = QueueCreateInfo {
+diff --git a/valhalla/build.sh b/valhalla/build.sh
+index 2010074..8d65139 100755
+--- a/valhalla/build.sh
++++ b/valhalla/build.sh
+@@ -4,6 +4,13 @@
+ #                                (needs git, meson, ninja, python-mako, glslang, mingw-w64; a few minutes)
+ #   valhalla/build.sh            victory.exe, diagnostics profile (scripted keys, frame generation) -> bin/
+ #   valhalla/build.sh release    release profile with scripted keys (no frame generation)
++# Options (environment):
++#   TARGET_CPU=x86-64-v3|znver5|x86-64   code generation of victory.exe (default x86-64-v3: AVX2, as upstream's own
++#                                        build.sh; this script had no target-cpu at all, i.e. baseline x86-64)
++#   DIAG_FAST=1                          diag profile with thin LTO and one codegen unit (slower build, faster code)
++#   MESA_MARCH=native                    drivers: build the patched RADV with -march=<this> (mesa is reconfigured)
++# Each TARGET_CPU / DIAG_FAST combination gets its own cargo target folder, and its exe is also kept as
++# bin/victory-<cpu>-<profile>.exe, so builds can be compared with `EXE=... valhalla/play.sh`.
+ # victory.exe is built for Windows with cargo-xwin (`cargo install cargo-xwin`; it fetches the
+ # Windows SDK on first use). Build output goes to VALHALLA_HOME/build, not into the source tree.
+ set -euo pipefail
+@@ -41,6 +48,11 @@ if [ "${1:-diag}" = drivers ]; then
+       -Dvulkan-drivers=amd -Dgallium-drivers= -Dplatforms=x11,wayland -Dllvm=disabled \
+       -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dgbm=disabled -Dglx=disabled -Degl=disabled \
+       -Dvideo-codecs= -Dvulkan-layers= -Dtools=
++  if [ -n "${MESA_MARCH:-}" ]; then
++    # Back up the generic driver once, so it can be put back: cp -a drivers/mesa-generic drivers/mesa
++    [ -d "$H/drivers/mesa-generic" ] || [ ! -d "$H/drivers/mesa" ] || cp -a "$H/drivers/mesa" "$H/drivers/mesa-generic"
++    meson configure "$D/mesa/build" -Dc_args="-march=$MESA_MARCH" -Dcpp_args="-march=$MESA_MARCH"
++  fi
+   nice -n 10 meson install -C "$D/mesa/build"
+   src vkd3d https://github.com/HansKristian-Work/vkd3d-proton 71cae091b06571e51446cf2a937f0b04c237c04d
+   [ -f "$D/vkd3d/build/build.ninja" ] || meson setup "$D/vkd3d/build" "$D/vkd3d" --cross-file "$D/vkd3d/build-win64.txt" \
+@@ -52,14 +64,24 @@ if [ "${1:-diag}" = drivers ]; then
+   exit
+ fi
+ 
+-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$H/build/target}"
++TARGET_CPU="${TARGET_CPU:-x86-64-v3}"
++export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="${CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS:-} -C target-cpu=$TARGET_CPU"
++tag="$TARGET_CPU"
++if [ "${DIAG_FAST:-0}" = 1 ] && [ "${1:-diag}" != release ]; then
++  export CARGO_PROFILE_DIAG_LTO=thin CARGO_PROFILE_DIAG_CODEGEN_UNITS=1
++  tag="$tag-fast"
++fi
++export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$H/build/target-$tag}"
+ cd "$REPO"
+ if [ "${1:-diag}" = release ]; then
+   cargo xwin build --locked --release -p victory --features keys --bins --target x86_64-pc-windows-msvc
+   out="$CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/victory.exe"
++  profile=release
+ else
+   cargo xwin build --locked --profile diag -p victory --features diagnostics --bins --target x86_64-pc-windows-msvc
+   out="$CARGO_TARGET_DIR/x86_64-pc-windows-msvc/diag/victory.exe"
++  profile=diag
+ fi
++cp "$out" "$H/bin/victory-$tag-$profile.exe"
+ cp "$out" "$H/bin/victory.exe"
+ echo "$H/bin/victory.exe built"

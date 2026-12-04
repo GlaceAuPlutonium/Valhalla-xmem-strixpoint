@@ -244,6 +244,11 @@ static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static LIVE_VRAM: AtomicU64 = AtomicU64::new(0);
 
 const CARD_KEPT_FOR_HOST: u64 = 12 << 30;
+// An integrated GPU (an APU) has no card of its own: its "card memory" is the
+// same RAM as the title's, so the host does not need a big separate reserve.
+// Only a starting point: `VICTORY_CARD_KEPT_MB` still wins, and
+// `VICTORY_CARD_KEPT_MB=12288` gives the old behaviour back.
+const CARD_KEPT_FOR_HOST_INTEGRATED: u64 = 6 << 30;
 const CARD_FOR_TITLE_AT_LEAST: u64 = 1 << 30;
 
 const PAGES: usize = 1 << 21;
@@ -494,7 +499,7 @@ fn symbol<T: Copy>(library: *mut c_void, name: &std::ffi::CStr) -> Option<T> {
     Some(unsafe { std::mem::transmute_copy(&at) })
 }
 
-fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
+fn card_memory(memory: &MemoryProperties, integrated: bool) -> Option<(u32, u64)> {
     let kinds = &memory.kinds[..memory.types as usize];
     let kind = kinds
         .iter()
@@ -508,12 +513,23 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
         return None;
     }
     // `VICTORY_CARD_KEPT_MB` (Valhalla-xmem): the card memory kept for the
-    // host's own resources (12 GiB without it); the rest of what the CPU
-    // reaches is room for title memory.
+    // host's own resources (12 GiB without it, 6 GiB on an integrated GPU);
+    // the rest of what the CPU reaches is room for title memory.
+    let default_kept = if integrated {
+        CARD_KEPT_FOR_HOST_INTEGRATED
+    } else {
+        CARD_KEPT_FOR_HOST
+    };
     let kept = std::env::var("VICTORY_CARD_KEPT_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(CARD_KEPT_FOR_HOST, |mb| mb << 20);
+        .map_or(default_kept, |mb| mb << 20);
+    tracing::info!(
+        integrated,
+        reached_mb = reached >> 20,
+        kept_mb = kept >> 20,
+        "unified memory: card memory kept for the host's own resources"
+    );
     Some((
         kind as u32,
         reached.saturating_sub(kept).max(CARD_FOR_TITLE_AT_LEAST),
@@ -564,23 +580,32 @@ fn load() -> Option<Um> {
     let mut count = 8u32;
     let mut devices = [0usize; 8];
     unsafe { enumerate(instance, &mut count, devices.as_mut_ptr()) };
-    let mut picked = None;
+    // A discrete AMD card first (device type 2); failing that an AMD APU (type
+    // 1, integrated), whose card memory is the same RAM as the title's.
+    let mut picked: Option<(usize, bool)> = None;
     for &physical in &devices[..count as usize] {
         let mut p: DeviceProperties = unsafe { std::mem::zeroed() };
         unsafe { properties(physical, &mut p) };
-        if p.vendor == 0x1002 && p.kind == 2 {
-            picked = Some(physical);
-            break;
+        if p.vendor != 0x1002 {
+            continue;
+        }
+        match p.kind {
+            2 => {
+                picked = Some((physical, false));
+                break;
+            }
+            1 if picked.is_none() => picked = Some((physical, true)),
+            _ => {}
         }
     }
-    let physical = picked?;
+    let (physical, integrated) = picked?;
     let mut memory: MemoryProperties = unsafe { std::mem::zeroed() };
     unsafe { memory_properties(physical, &mut memory) };
     let kinds = &memory.kinds[..memory.types as usize];
     let ram = kinds
         .iter()
         .position(|k| k.flags == HOST_VISIBLE | HOST_COHERENT | HOST_CACHED)? as u32;
-    let vram = card_memory(&memory);
+    let vram = card_memory(&memory, integrated);
 
     let priority = 1.0f32;
     let queue = QueueCreateInfo {
