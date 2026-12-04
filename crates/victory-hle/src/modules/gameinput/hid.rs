@@ -205,6 +205,71 @@ pub(super) fn sony_rumble(
     r
 }
 
+/// Nintendo's Pro Controller (USB and Bluetooth). Its descriptor declares the
+/// full input report (id 0x30) as if it were a generic pad, but the sticks
+/// are packed 12-bit values, so the generic parser reads garbage from it. We
+/// read the report ourselves, as Linux's `hid-nintendo` driver does.
+const NINTENDO: u16 = 0x057E;
+
+pub(super) fn is_nintendo_pro(vendor: u16, product: u16) -> bool {
+    vendor == NINTENDO && product == 0x2009
+}
+
+/// A stick's two 12-bit axes, packed in three bytes and centred near 2048,
+/// as -1..1 with right and *up* positive (the pad reports up as larger, the
+/// console's pad too, so no sign flip afterwards).
+fn nintendo_stick(b0: u8, b1: u8, b2: u8) -> (f32, f32) {
+    let x = u16::from(b0) | (u16::from(b1 & 0x0F) << 8);
+    let y = u16::from(b1 >> 4) | (u16::from(b2) << 4);
+    let axis = |v: u16| ((f32::from(v) - 2048.0) / 1500.0).clamp(-1.0, 1.0);
+    (axis(x), axis(y))
+}
+
+/// The Pro Controller's standard full input report (id 0x30; 0x21, a
+/// subcommand reply, starts the same way) as the console's pad, buttons by
+/// physical position: the bottom, right, top and left face buttons (B, A,
+/// X, Y on the pad) as the Xbox A, B, Y and X; L/R as the shoulders; ZL/ZR
+/// as the triggers (digital); Minus/Plus as View/Menu.
+pub(super) fn nintendo_report(r: &[u8]) -> Option<PadState> {
+    if !matches!(*r.first()?, 0x30 | 0x21) {
+        return None;
+    }
+    let r = r.get(..12)?;
+    let (right, shared, left) = (r[3], r[4], r[5]);
+    let mut buttons = 0u32;
+    for (byte, bit, button) in [
+        (right, 0x04u8, B), // B, the bottom button
+        (right, 0x08, A),   // A, the right one
+        (right, 0x02, X),   // X, the top one
+        (right, 0x01, Y),   // Y, the left one
+        (right, 0x40, RIGHT_SHOULDER),
+        (shared, 0x01, VIEW), // Minus
+        (shared, 0x02, MENU), // Plus
+        (shared, 0x04, RIGHT_STICK),
+        (shared, 0x08, LEFT_STICK),
+        (left, 0x01, DOWN),
+        (left, 0x02, UP),
+        (left, 0x04, RIGHT),
+        (left, 0x08, LEFT),
+        (left, 0x40, LEFT_SHOULDER),
+    ] {
+        if byte & bit != 0 {
+            buttons |= button;
+        }
+    }
+    let (left_x, left_y) = nintendo_stick(r[6], r[7], r[8]);
+    let (right_x, right_y) = nintendo_stick(r[9], r[10], r[11]);
+    Some(PadState {
+        buttons,
+        left_trigger: if left & 0x80 != 0 { 1.0 } else { 0.0 }, // ZL
+        right_trigger: if right & 0x80 != 0 { 1.0 } else { 0.0 }, // ZR
+        left_x,
+        left_y,
+        right_x,
+        right_y,
+    })
+}
+
 /// Generic Desktop usages a gamepad's axes and hat use.
 pub(super) const USAGE_X: u16 = 0x30;
 pub(super) const USAGE_HAT: u16 = 0x39;
@@ -388,6 +453,7 @@ mod host {
     /// How a pad's reports are read.
     enum Reader {
         Sony(Sony),
+        Nintendo,
         /// The axes present (index in X..Rz) and their ranges.
         Generic {
             preparsed: Preparsed,
@@ -401,6 +467,7 @@ mod host {
         fn read(&self, report: &mut [u8]) -> Option<PadState> {
             match self {
                 Reader::Sony(pad) => sony_report(*pad, report),
+                Reader::Nintendo => nintendo_report(report),
                 Reader::Generic {
                     preparsed,
                     axes,
@@ -589,14 +656,15 @@ mod host {
         let preparsed = Preparsed(raw);
         let mut caps = HIDP_CAPS::default();
         // SAFETY: this device's preparsed data.
+        let nintendo = is_nintendo_pro(attributes.VendorID, attributes.ProductID);
         if unsafe { HidP_GetCaps(preparsed.0, &mut caps) } != HIDP_STATUS_SUCCESS
-            || caps.UsagePage != 0x01
-            || !matches!(caps.Usage, JOYSTICK | GAMEPAD)
+            || (!nintendo && (caps.UsagePage != 0x01 || !matches!(caps.Usage, JOYSTICK | GAMEPAD)))
         {
             return None;
         }
         let name = String::from_utf16_lossy(path).to_ascii_lowercase();
         let (reader, output) = match Sony::of(attributes.VendorID, attributes.ProductID) {
+            None if nintendo => (Reader::Nintendo, None),
             Some(sony) => {
                 // The Bluetooth HID service's id in the path, or the long
                 // Bluetooth reports.
@@ -659,6 +727,7 @@ mod host {
             product = format_args!("{:04x}", attributes.ProductID),
             kind = match &reader {
                 Reader::Sony(s) => format!("{s:?}"),
+                Reader::Nintendo => "nintendo".into(),
                 Reader::Generic { .. } => "generic".into(),
             },
             "HID pad connected"
@@ -671,7 +740,10 @@ mod host {
             output,
             rumble: Mutex::new((0, 0)),
         };
-        Some((pad, reader, usize::from(caps.InputReportByteLength), read))
+        // The Pro Controller's reports are 64 bytes whatever its descriptor
+        // says; a buffer that is too small would cut them short.
+        let length = usize::from(caps.InputReportByteLength).max(if nintendo { 64 } else { 1 });
+        Some((pad, reader, length, read))
     }
 
     /// A value's logical range; a range declared unsigned in fewer bits than
@@ -851,6 +923,111 @@ mod tests {
         // Reports that are not input state.
         assert_eq!(sony_report(Sony::DualShock4, &[0x05, 0, 0]), None);
         assert_eq!(sony_report(Sony::DualSense, &[]), None);
+    }
+
+    /// A Pro Controller standard full report (id 0x30) with the given
+    /// button bytes (right, shared, left) and sticks (raw 12-bit x, y).
+    fn pro_report(buttons: [u8; 3], left: (u16, u16), right: (u16, u16)) -> Vec<u8> {
+        let pack = |(x, y): (u16, u16)| {
+            [
+                x as u8,
+                ((x >> 8) as u8 & 0x0F) | ((y & 0x0F) << 4) as u8,
+                (y >> 4) as u8,
+            ]
+        };
+        let mut r = vec![0u8; 64];
+        r[0] = 0x30;
+        r[3..6].copy_from_slice(&buttons);
+        r[6..9].copy_from_slice(&pack(left));
+        r[9..12].copy_from_slice(&pack(right));
+        r
+    }
+
+    #[test]
+    fn a_pro_controller_is_known_by_vendor_and_product() {
+        assert!(is_nintendo_pro(0x057E, 0x2009));
+        assert!(!is_nintendo_pro(0x057E, 0x2006));
+        assert!(!is_nintendo_pro(0x054C, 0x2009));
+    }
+
+    #[test]
+    fn a_pro_controller_at_rest_is_an_idle_console_pad() {
+        let r = pro_report([0; 3], (2048, 2048), (2048, 2048));
+        let pad = nintendo_report(&r).unwrap();
+        assert_eq!(pad, PadState::default());
+    }
+
+    #[test]
+    fn a_pro_controller_face_buttons_go_by_position() {
+        // Right byte: Y 0x01, X 0x02, B 0x04, A 0x08, R 0x40, ZR 0x80.
+        let at = |bit: u8| {
+            nintendo_report(&pro_report([bit, 0, 0], (2048, 2048), (2048, 2048)))
+                .unwrap()
+                .buttons
+        };
+        assert_eq!(at(0x04), B); // bottom
+        assert_eq!(at(0x08), A); // right
+        assert_eq!(at(0x02), X); // top
+        assert_eq!(at(0x01), Y); // left
+        assert_eq!(at(0x40), RIGHT_SHOULDER);
+        let zr = nintendo_report(&pro_report([0x80, 0, 0], (2048, 2048), (2048, 2048))).unwrap();
+        assert_eq!(
+            (zr.buttons, zr.right_trigger, zr.left_trigger),
+            (0, 1.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn a_pro_controller_menu_dpad_and_left_side_buttons() {
+        // Shared byte: Minus 0x01, Plus 0x02, R3 0x04, L3 0x08 (Home and
+        // Capture are not the console's). Left byte: down 0x01, up 0x02,
+        // right 0x04, left 0x08, L 0x40, ZL 0x80.
+        let r = pro_report(
+            [0, 0x01 | 0x08 | 0x10, 0x02 | 0x08 | 0x40 | 0x80],
+            (2048, 2048),
+            (2048, 2048),
+        );
+        let pad = nintendo_report(&r).unwrap();
+        assert_eq!(pad.buttons, VIEW | LEFT_STICK | UP | LEFT | LEFT_SHOULDER);
+        assert_eq!((pad.left_trigger, pad.right_trigger), (1.0, 0.0));
+        let r = pro_report([0, 0x02 | 0x04, 0x01 | 0x04], (2048, 2048), (2048, 2048));
+        assert_eq!(
+            nintendo_report(&r).unwrap().buttons,
+            MENU | RIGHT_STICK | DOWN | RIGHT
+        );
+    }
+
+    #[test]
+    fn a_pro_controller_stick_pushed_up_and_right_is_positive() {
+        // The pad reports right and up as larger; the console's pad has
+        // them positive too.
+        let r = pro_report([0; 3], (3700, 3700), (400, 400));
+        let pad = nintendo_report(&r).unwrap();
+        assert_eq!((pad.left_x, pad.left_y), (1.0, 1.0));
+        assert_eq!((pad.right_x, pad.right_y), (-1.0, -1.0));
+        let r = pro_report([0; 3], (2048 + 750, 2048 - 750), (2048, 2048));
+        let pad = nintendo_report(&r).unwrap();
+        assert_eq!((pad.left_x, pad.left_y), (0.5, -0.5));
+    }
+
+    #[test]
+    fn a_pro_controller_report_that_is_not_state_is_skipped() {
+        assert_eq!(nintendo_report(&[]), None);
+        assert_eq!(nintendo_report(&[0x3F, 0, 0]), None);
+        assert_eq!(nintendo_report(&[0x81; 64]), None);
+        // Too short to hold the sticks.
+        assert_eq!(nintendo_report(&[0x30; 8]), None);
+        // A subcommand reply starts like the state report.
+        assert!(
+            nintendo_report(
+                &pro_report([0; 3], (2048, 2048), (2048, 2048))
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| if i == 0 { 0x21 } else { *b })
+                    .collect::<Vec<_>>()
+            )
+            .is_some()
+        );
     }
 
     #[test]
